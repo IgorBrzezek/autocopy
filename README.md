@@ -344,3 +344,4 @@ gcc autocopy.c -o autocopy.exe -lkernel32 -luser32 -lgdi32 -static
 
 For issues, questions, or feature requests, please visit the [GitHub repository](https://github.com/IgorBrzezek/Auto-Copy).
 
+"# skrypty" 
