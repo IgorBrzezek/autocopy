@@ -1,6 +1,6 @@
 # Makefile for autocopy
 # Author: Igor Brzezek
-# Version: 0.0.4
+# Version: 0.0.6
 
 CC = gcc
 CFLAGS = -Wall -O2 -static

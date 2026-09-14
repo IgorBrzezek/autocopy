@@ -1,4 +1,5 @@
 #include <X11/Xlib.h>
+#include <X11/Xatom.h>
 #include <X11/Xutil.h>
 #include <X11/extensions/XTest.h>
 #include <X11/extensions/record.h>
@@ -15,8 +16,9 @@
 #include <termios.h>
 #include <signal.h>
 
-#define APP_VERSION "0.0.5-linux"
+#define APP_VERSION "0.0.7-linux"
 #define APP_AUTHOR "Igor Brzezek"
+#define APP_DATE "14.09.2026"
 #define MAX_PATH 260
 
 // Global configuration
@@ -34,12 +36,19 @@ int maxDoubleClickTime = 500;
 int minTime = 0;
 int maxTime = 500;
 
+// Pause state (toggled with ALT+SHIFT+P, watched via XRecord)
+bool bPaused = false;
+bool bPKeyDown = false;
+bool bAltKeyPressed = false;
+bool bShiftKeyPressed = false;
+
 // Statistics and info
 int nTotalTexts = 0;
 long long nTotalChars = 0;
 char szStartTime[64] = {0};
 char szLogFile[MAX_PATH] = {0};
 char szArgsInfo[512] = "Arguments: ";
+char szClipboardStatus[1024] = "In clipboard: (none)";
 
 // TUI state
 #define MAX_TUI_LINES 10000
@@ -114,10 +123,19 @@ void DrawTUIHeader() {
   printf("\033[1;1H");
   printf("\033[44m\033[97m");
   char line1[512];
-  snprintf(line1, sizeof(line1), " autocopy v%s | Started: %s (CTRL-C to stop, CTRL-ENTER to copy)",
+  snprintf(line1, sizeof(line1), " autocopy v%s | Started: %s (CTRL-C to stop, CTRL-ENTER to copy, ALT-SHIFT-P to pause)",
            APP_VERSION, szStartTime);
   printf("%-*s", terminalWidth, line1);
   printf("\033[0m");
+
+  // Pause indicator overlay in line 1: white text on bright red background
+  if (bPaused) {
+    int labelStart = terminalWidth - 8 + 1;
+    if (labelStart < 1)
+      labelStart = 1;
+    printf("\033[1;%dH", labelStart);
+    printf("\033[101m\033[97m PAUSED \033[0m");
+  }
 
   printf("\033[2;1H");
   printf("\033[42m\033[97m");
@@ -139,10 +157,33 @@ void DrawTUIHeader() {
   fflush(stdout);
 }
 
+void DrawClipboardStatus() {
+  GetTerminalSize();
+
+  int prefixLen = 14;
+  int maxContent = terminalWidth - 3 - prefixLen;
+  if (maxContent < 0)
+    maxContent = 0;
+
+  const char *content = szClipboardStatus + prefixLen;
+  char displayLine[1024];
+  if ((int)strlen(content) > maxContent) {
+    snprintf(displayLine, sizeof(displayLine), "In clipboard: %.*s...", maxContent, content);
+  } else {
+    snprintf(displayLine, sizeof(displayLine), "%s", szClipboardStatus);
+  }
+
+  printf("\033[%d;1H", terminalHeight);
+  printf("\033[32m");
+  printf("%-*.*s", terminalWidth, terminalWidth, displayLine);
+  printf("\033[0m");
+  fflush(stdout);
+}
+
 void RedrawTUILogs() {
   GetTerminalSize();
 
-  int logAreaHeight = terminalHeight - 3;
+  int logAreaHeight = terminalHeight - 4;
   int startLine = tuiScrollOffset;
 
   if (startLine < 0) startLine = 0;
@@ -168,6 +209,8 @@ void RedrawTUILogs() {
     }
   }
 
+  DrawClipboardStatus();
+
   fflush(stdout);
 }
 
@@ -186,7 +229,7 @@ void AddTUILogMessage(const char *text) {
     tuiLogBuffer[tuiMaxLogLines - 1] = strdup(truncatedText);
   }
 
-  int logAreaHeight = terminalHeight - 3;
+  int logAreaHeight = terminalHeight - 4;
   if (tuiLogCount > logAreaHeight) {
     tuiScrollOffset = tuiLogCount - logAreaHeight;
   }
@@ -218,56 +261,61 @@ void *keyboard_input_thread(void *arg) {
   int ch;
   while (1) {
     ch = getchar();
-    if (ch == 27) {
-      int ch2 = getchar();
-      int ch3 = getchar();
-      if (ch2 == 91) {
-        if (ch3 == 65) {
-          if (tuiSelectedLine > 0) {
-            tuiSelectedLine--;
-            if (tuiSelectedLine < tuiScrollOffset) {
-              tuiScrollOffset = tuiSelectedLine;
+    // Ignore navigation/copy controls while paused (ALT+SHIFT+P resumes)
+    if (!bPaused) {
+      if (ch == 27) {
+        int ch2 = getchar();
+        int ch3 = getchar();
+        if (ch2 == 91) {
+          if (ch3 == 65) {
+            if (tuiSelectedLine > 0) {
+              tuiSelectedLine--;
+              if (tuiSelectedLine < tuiScrollOffset) {
+                tuiScrollOffset = tuiSelectedLine;
+              }
             }
+            DrawTUIHeader();
+            RedrawTUILogs();
+          } else if (ch3 == 66) {
+            int logAreaHeight = terminalHeight - 4;
+            if (tuiSelectedLine < tuiLogCount - 1) {
+              tuiSelectedLine++;
+              if (tuiSelectedLine >= tuiScrollOffset + logAreaHeight) {
+                tuiScrollOffset = tuiSelectedLine - logAreaHeight + 1;
+              }
+            }
+            DrawTUIHeader();
+            RedrawTUILogs();
           }
+        }
+      } else if (ch == 10 || ch == 13) {
+        // Check if Ctrl is pressed using XQueryKeymap
+        bool ctrl_pressed = false;
+        if (ctrl_display && (ctrl_l_code || ctrl_r_code)) {
+          char keys_return[32];
+          XQueryKeymap(ctrl_display, keys_return);
+          if (ctrl_l_code && (keys_return[ctrl_l_code >> 3] & (1 << (ctrl_l_code & 7)))) {
+            ctrl_pressed = true;
+          }
+          if (ctrl_r_code && (keys_return[ctrl_r_code >> 3] & (1 << (ctrl_r_code & 7)))) {
+            ctrl_pressed = true;
+          }
+        }
+        
+        if (ctrl_pressed && tuiSelectedLine >= 0 && tuiSelectedLine < tuiLogCount && tuiLogBuffer[tuiSelectedLine]) {
+          CopyToClipboard(tuiLogBuffer[tuiSelectedLine]);
           DrawTUIHeader();
           RedrawTUILogs();
-        } else if (ch3 == 66) {
-          int logAreaHeight = terminalHeight - 3;
-          if (tuiSelectedLine < tuiLogCount - 1) {
-            tuiSelectedLine++;
-            if (tuiSelectedLine >= tuiScrollOffset + logAreaHeight) {
-              tuiScrollOffset = tuiSelectedLine - logAreaHeight + 1;
-            }
-          }
-          DrawTUIHeader();
-          RedrawTUILogs();
         }
+      } else if (ch == 'u' || ch == 'U') {
+        tuiScrollOffset--;
+        DrawTUIHeader();
+        RedrawTUILogs();
+      } else if (ch == 'd' || ch == 'D') {
+        tuiScrollOffset++;
+        DrawTUIHeader();
+        RedrawTUILogs();
       }
-    } else if (ch == 10 || ch == 13) {
-      // Check if Ctrl is pressed using XQueryKeymap
-      bool ctrl_pressed = false;
-      if (ctrl_display && (ctrl_l_code || ctrl_r_code)) {
-        char keys_return[32];
-        XQueryKeymap(ctrl_display, keys_return);
-        if (ctrl_l_code && (keys_return[ctrl_l_code >> 3] & (1 << (ctrl_l_code & 7)))) {
-          ctrl_pressed = true;
-        }
-        if (ctrl_r_code && (keys_return[ctrl_r_code >> 3] & (1 << (ctrl_r_code & 7)))) {
-          ctrl_pressed = true;
-        }
-      }
-      
-      if (ctrl_pressed && tuiSelectedLine >= 0 && tuiSelectedLine < tuiLogCount && tuiLogBuffer[tuiSelectedLine]) {
-        CopyToClipboard(tuiLogBuffer[tuiSelectedLine]);
-      }
-    } else if (ch == 'u' || ch == 'U') {
-      tuiScrollOffset--;
-      DrawTUIHeader();
-      RedrawTUILogs();
-    } else if (ch == 'd' || ch == 'D') {
-      tuiScrollOffset++;
-      DrawTUIHeader();
-      RedrawTUILogs();
     }
   }
 
@@ -291,7 +339,7 @@ void WriteToLog(const char *text) {
 }
 
 void send_ctrl_c() {
-  if (!ctrl_display)
+  if (!ctrl_display || bPaused)
     return;
 
   // Get keycodes
@@ -375,6 +423,8 @@ void CopyToClipboard(const char *text) {
   copyClipboardText = strdup(text);
   pthread_mutex_unlock(&clipboardMutex);
 
+  snprintf(szClipboardStatus, sizeof(szClipboardStatus), "In clipboard: %s", text);
+
   if (!clipboardDisplay)
     return;
 
@@ -455,6 +505,8 @@ void PrintClipboardText() {
   if (text) {
     WriteToLog(text);
 
+    snprintf(szClipboardStatus, sizeof(szClipboardStatus), "In clipboard: %s", text);
+
     if (bTUI) {
       nTotalTexts++;
       nTotalChars += (long long)strlen(text);
@@ -465,6 +517,143 @@ void PrintClipboardText() {
 
     free(text);
   }
+}
+
+// --- Terminal window focus detection ---
+// The ALT+SHIFT+P hotkey is accepted only while the terminal window that
+// runs this program has input focus. We locate the terminal process by
+// finding the owner of the master end of our controlling pty, then compare
+// it against the _NET_WM_PID of the currently focused window.
+
+static unsigned long GetWindowPID(Display *dpy, Window w) {
+  Atom net_wm_pid = XInternAtom(dpy, "_NET_WM_PID", True);
+  if (net_wm_pid == None)
+    return 0;
+
+  Atom type_ret = None;
+  int format_ret = 0;
+  unsigned long nitems_ret = 0, after_ret = 0;
+  unsigned char *prop = NULL;
+  if (XGetWindowProperty(dpy, w, net_wm_pid, 0, 1, False, XA_CARDINAL,
+                         &type_ret, &format_ret, &nitems_ret, &after_ret,
+                         &prop) != Success || !prop || nitems_ret < 1) {
+    if (prop)
+      XFree(prop);
+    return 0;
+  }
+
+  unsigned long pid = (unsigned long)(*(unsigned long *)prop);
+  XFree(prop);
+  return pid;
+}
+
+// True when pid belongs to the terminal that runs us. The emulator either is
+// an ancestor of our process (xterm, alacritty, kitty, konsole, ...) or, in
+// multi-process terminals (e.g. gnome-terminal), it is the process that forked
+// the shell that runs us, so one of our ancestors is a descendant of pid.
+static pid_t ReadPpid(pid_t cur) {
+  char path[64];
+  snprintf(path, sizeof(path), "/proc/%d/stat", (int)cur);
+  FILE *f = fopen(path, "r");
+  if (!f)
+    return -1;
+  char buf[2048];
+  size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+  fclose(f);
+  buf[n] = '\0';
+  char *rp = strrchr(buf, ')');
+  if (!rp)
+    return -1;
+  char *q = rp + 1;
+  while (*q == ' ')
+    q++;
+  if (*q)
+    q++;
+  while (*q == ' ')
+    q++;
+  return (pid_t)strtol(q, NULL, 10);
+}
+
+// True if walking the parent chain from `from` reaches `target`.
+static bool IsAncestorOfProcess(pid_t target, pid_t from) {
+  pid_t cur = from;
+  for (int d = 0; cur > 1 && d < 256; d++) {
+    if (cur == target)
+      return true;
+    pid_t next = ReadPpid(cur);
+    if (next < 0 || next == cur)
+      return false;
+    cur = next;
+  }
+  return false;
+}
+
+static bool ProcessIsOurTerminal(pid_t pid) {
+  if (pid <= 0)
+    return false;
+
+  pid_t cur = (pid_t)getpid();
+  pid_t nearest = (pid_t)getppid();
+  for (int d = 0; cur > 1 && d < 64; d++) {
+    if (cur == pid)
+      return true;
+    pid_t next = ReadPpid(cur);
+    if (next < 0)
+      break;
+    cur = next;
+  }
+
+  if (nearest > 1 && IsAncestorOfProcess(pid, nearest))
+    return true;
+  return false;
+}
+
+// True if the terminal window running this program currently has focus.
+static bool IsOurTerminalFocused(void) {
+  if (!ctrl_display)
+    return true;
+
+  Window focus = None;
+  int revert = 0;
+  if (!XGetInputFocus(ctrl_display, &focus, &revert))
+    return true;
+  if (focus == None || focus == PointerRoot)
+    return true;
+
+  Window root = DefaultRootWindow(ctrl_display);
+  Window w = focus;
+  unsigned long first_pid = 0;
+
+  while (w != root) {
+    unsigned long win_pid = GetWindowPID(ctrl_display, w);
+    if (win_pid != 0 && win_pid != 1 &&
+        win_pid != (unsigned long)getpid()) {
+      if (ProcessIsOurTerminal((pid_t)win_pid))
+        return true;
+      if (first_pid == 0)
+        first_pid = win_pid;
+    }
+
+    Window r = None, parent = None;
+    Window *children = NULL;
+    unsigned int nchildren = 0;
+    if (!XQueryTree(ctrl_display, w, &r, &parent, &children, &nchildren)) {
+      if (children)
+        XFree(children);
+      break;
+    }
+    if (children) {
+      XFree(children);
+      children = NULL;
+    }
+    if (parent == None)
+      break;
+    w = parent;
+  }
+
+  if (first_pid != 0)
+    return ProcessIsOurTerminal((pid_t)first_pid);
+  return true; // Cannot determine -> keep previous global behavior.
 }
 
 void event_callback(XPointer ptr, XRecordInterceptData *data) {
@@ -481,11 +670,21 @@ void event_callback(XPointer ptr, XRecordInterceptData *data) {
     // Use XKeysymToKeycode to get the correct keycodes for this system
     static int ctrl_l_code = 0;
     static int ctrl_r_code = 0;
+    static int alt_l_code = 0;
+    static int alt_r_code = 0;
+    static int shift_l_code = 0;
+    static int shift_r_code = 0;
+    static int p_code = 0;
     static bool initialized = false;
     
     if (!initialized && ctrl_display) {
       ctrl_l_code = XKeysymToKeycode(ctrl_display, XK_Control_L);
       ctrl_r_code = XKeysymToKeycode(ctrl_display, XK_Control_R);
+      alt_l_code = XKeysymToKeycode(ctrl_display, XK_Alt_L);
+      alt_r_code = XKeysymToKeycode(ctrl_display, XK_Alt_R);
+      shift_l_code = XKeysymToKeycode(ctrl_display, XK_Shift_L);
+      shift_r_code = XKeysymToKeycode(ctrl_display, XK_Shift_R);
+      p_code = XKeysymToKeycode(ctrl_display, XK_p);
       initialized = true;
     }
     
@@ -495,11 +694,44 @@ void event_callback(XPointer ptr, XRecordInterceptData *data) {
       bCtrlKeyPressed = (type == KeyPress);
       pthread_mutex_unlock(&ctrlKeyMutex);
     }
+
+    if ((alt_l_code && keycode == alt_l_code) ||
+        (alt_r_code && keycode == alt_r_code))
+      bAltKeyPressed = (type == KeyPress);
+    if ((shift_l_code && keycode == shift_l_code) ||
+        (shift_r_code && keycode == shift_r_code))
+      bShiftKeyPressed = (type == KeyPress);
+
+    // Handle ALT+SHIFT+P to toggle pause (only while the terminal running
+    // this program has focus). Alt/Shift state is tracked from the record
+    // stream itself (not queried live), so the toggle works even while the
+    // record loop is busy copying.
+    if (p_code && keycode == p_code) {
+      if (type == KeyRelease) {
+        bPKeyDown = false;
+      } else if (type == KeyPress) {
+        if (!bPKeyDown && bAltKeyPressed && bShiftKeyPressed &&
+            IsOurTerminalFocused()) {
+          bPKeyDown = true;
+          bPaused = !bPaused;
+          if (bTUI) {
+            DrawTUIHeader();
+            RedrawTUILogs();
+          } else if (!bBatch) {
+            if (bPaused)
+              printf("\n*** PAUSED: Press ALT+SHIFT+P to resume ***\n");
+            else
+              printf("\n*** RESUMED: Press ALT+SHIFT+P to pause again ***\n");
+            fflush(stdout);
+          }
+        }
+      }
+    }
   }
 
   if (type == ButtonRelease) {
     int button = xdata[1];
-    if (button == 1) {
+    if (button == 1 && !bPaused) {
       Time now = data->server_time;
       Time diff = now - lastClickTime;
 
@@ -590,7 +822,9 @@ void *record_thread(void *arg) {
 void ShowShortHelp(const char *name) {
   printf("autocopy v%s (Linux/X11)\n", APP_VERSION);
   printf("Author: %s\n", APP_AUTHOR);
-  printf("Exit: Press Ctrl+C in terminal to exit\n\n");
+  printf("Date: %s\n", APP_DATE);
+  printf("Exit: Press Ctrl+C in terminal to exit\n");
+  printf("Pause: Press ALT+SHIFT+P to pause/resume copying (when this terminal window is focused)\n\n");
   printf("Usage: %s [options]\n", name);
   printf("Options: -h --help --version --showtext --1click --2click --3click --alt --ctrl --ctrl1 --ctrl2 --tui --log <file> --logbuffer N --linesize M --mintime <ms> --maxtime <ms> -b --batch\n");
 }
@@ -599,7 +833,9 @@ void ShowShortHelp(const char *name) {
 void ShowLongHelp(const char *name) {
   printf("autocopy v%s (Linux/X11)\n", APP_VERSION);
   printf("Author: %s\n", APP_AUTHOR);
-  printf("Exit: Press Ctrl+C in terminal to exit\n\n");
+  printf("Date: %s\n", APP_DATE);
+  printf("Exit: Press Ctrl+C in terminal to exit\n");
+  printf("Pause: Press ALT+SHIFT+P to pause/resume copying (when this terminal window is focused)\n\n");
   printf("Usage: %s [options]\n", name);
 
   printf("\nGeneral Options:\n");
@@ -635,9 +871,20 @@ void ShowLongHelp(const char *name) {
   printf("\nTiming Options:\n");
   printf("  --mintime <ms>    Minimum time in milliseconds between clicks to be considered part of a multi-click sequence (default: 0ms).\n");
   printf("  --maxtime <ms>    Maximum time in milliseconds between clicks to be considered part of a multi-click sequence (default: 500ms).\n");
+
+  printf("\nHotkeys:\n");
+  printf("  ALT+SHIFT+P       Toggle pause/resume copying (works only while the\n");
+  printf("                    terminal window running autocopy is focused).\n");
+  printf("                    While paused the program ignores mouse clicks and shows a\n");
+  printf("                    'PAUSED' indicator (white text on red background) in the TUI header.\n");
+  printf("  Ctrl+C            Exit the program.\n");
 }
 
 int main(int argc, char *argv[]) {
+  if (!XInitThreads()) {
+    fprintf(stderr, "Warning: XInitThreads failed.\n");
+  }
+
   for (int i = 1; i < argc; i++) {
     if (strcmp(argv[i], "-h") == 0) {
       ShowShortHelp(argv[0]);
@@ -716,11 +963,13 @@ int main(int argc, char *argv[]) {
              t->tm_year + 1900, t->tm_mon + 1, t->tm_mday,
              t->tm_hour, t->tm_min, t->tm_sec);
     DrawTUIHeader();
+    DrawClipboardStatus();
   } else if (!bBatch) {
     printf("autocopy linux started (X11). Press Ctrl+C in terminal to exit.\n");
     printf("Settings: %d click(s)%s%s\n", nRequiredClicks,
            bRequireAlt ? " + Alt" : "", bRequireCtrl ? " + Ctrl" : "");
     printf("Timing: Min %d ms, Max %d ms\n", minTime, maxTime);
+    printf("Press ALT+SHIFT+P to pause/resume copying (when this terminal window is focused).\n");
     fflush(stdout);
   }
 

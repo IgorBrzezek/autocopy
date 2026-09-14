@@ -1,4 +1,4 @@
-# autocopy v0.0.5
+# autocopy v0.0.7
 
 
 ## Purpose
@@ -13,6 +13,7 @@
 - **Modifier Key Support**: Optionally restrict copying to only when `Alt` or `Ctrl` is held down
 - **Ctrl Shortcuts**: Independent `Ctrl+Click` and `Ctrl+DoubleClick` triggers
 - **Terminal User Interface (TUI)**: Visual mode with live statistics and scrollable log
+- **Live Clipboard Status**: Bottom TUI line shows current clipboard content (`In clipboard: ...`) and updates automatically on every copy
 - **File Logging**: Log all copied text with timestamps to a file
 - **Timing Control**: Set minimum and maximum delays between clicks
 - **Buffer Management**: Configurable buffer size for TUI mode
@@ -21,6 +22,7 @@
   - Single Instance Enforcement: Prevents running multiple copies
   - Signal Handling: Prevents accidental closure
   - Process ID Validation: Checks active window ownership
+  - **Pause/Resume**: Press `ALT+SHIFT+P` globally to pause and resume copying
 
 ---
 
@@ -116,6 +118,7 @@ When using `--tui` option, the following keyboard controls are available:
 
 | Key | Action |
 | :--- | :--- |
+| **ALT+SHIFT+P** | Pause/Resume copying (works globally, shows PAUSED indicator) |
 | **Arrow Up** | Move selection up in log |
 | **Arrow Down** | Move selection down in log |
 | **Ctrl+Enter** | Copy selected item to clipboard |
@@ -249,6 +252,7 @@ The program installs a **low-level mouse hook** (`WH_MOUSE_LL`) to monitor `WM_L
 A second hook (`WH_KEYBOARD_LL`) manages keyboard input:
 
 - **Ctrl+Z**: Graceful exit when console is active
+- **ALT+SHIFT+P**: Toggle pause/resume (works globally, even outside the console window)
 - **Arrow Keys** (TUI mode): Navigate through log entries
 - **Ctrl+Enter** (TUI mode): Copy selected item to clipboard
 
@@ -271,6 +275,7 @@ Real-time display shows:
 - **Copy Count**: Total number of successful copies
 - **Total Characters**: Sum of all copied text lengths
 - **Average Length**: Average characters per copy
+- **Clipboard Status**: Bottom line shows the current clipboard content as `In clipboard: <text>`; if the text does not fit the window width, it is truncated and ends with `...`
 
 ---
 
@@ -281,6 +286,7 @@ Real-time display shows:
 - ✅ **Signal Handling**: Prevents accidental closure on `Ctrl+C`
 - ✅ **Process Validation**: Checks window ownership before sending commands
 - ✅ **Graceful Exit**: `Ctrl+Z` or window close
+- ✅ **Pause/Resume**: `ALT+SHIFT+P` toggles copying on/off globally with visual indicator
 - ⚠️ **Terminal Behavior**: In CMD/PowerShell, `Ctrl+C` creates a new line (normal Windows behavior)
 
 ---
@@ -332,11 +338,12 @@ gcc autocopy.c -o autocopy.exe -lkernel32 -luser32 -lgdi32 -static
 ## 📄 License & Information
 
 - **Author**: Igor Brzezek
-- **Version**: 0.0.5
-- **Date**: 30.01.2026
+- **Version**: 0.0.7
+- **Date**: 14.09.2026
 - **Target OS**: Windows (XP SP3+)
 - **Source Code**: [GitHub - IgorBrzezek/Auto-Copy](https://github.com/IgorBrzezek/Auto-Copy)
 - **Exit**: Press **Ctrl+Z** (when window is active) or close the console window
+- **Pause**: Press **ALT+SHIFT+P** (works globally) to pause/resume copying
 
 ---
 

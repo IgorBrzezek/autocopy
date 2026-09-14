@@ -12,6 +12,9 @@ The program operates by listening for specific mouse click patterns and optional
 -   **TUI Mode**: Provides an interactive Terminal User Interface to view a log of all copied text.
 -   **Log to File**: Option to log all copied text to a specified file.
 -   **Clipboard Management**: Manages system clipboard to provide the copied text.
+-   **Pause/Resume**: Press `ALT+SHIFT+P` to pause and resume copying (with a `PAUSED` indicator in the TUI header). The hotkey is accepted only when the terminal window running autocopy is the active (focused) window.
+-   **Clipboard Status**: In TUI mode, a live status bar at the bottom of the screen shows the current clipboard contents (`In clipboard: ...`), updated on every copy.
+-   **Safety Feature**: Uses an X11 record extension, so it does not interfere with the events you are using in other applications.
 
 ## Usage
 Run the program from your terminal with various options:
@@ -32,6 +35,7 @@ Run the program from your terminal with various options:
 -   `--ctrl1`: Always allow single-click + `Ctrl` to copy, overriding `--1click`, `--2click`, `--3click`, `--alt`, `--ctrl` if specified.
 -   `--ctrl2`: Always allow double-click + `Ctrl` to copy, overriding other click/modifier options if specified.
 -   `--tui`: Enable Terminal User Interface mode.
+    -   The bottom line shows a live status bar with the current clipboard contents (`In clipboard: ...`), updated after every copy.
     -   In TUI mode, use arrow keys to navigate logs.
     -   Press `Ctrl+Enter` to copy the currently selected log line to the system clipboard.
         -   The selected text will be copied and ready to paste elsewhere.
@@ -54,6 +58,10 @@ Run the program from your terminal with various options:
 -   `--mintime <ms>`: Minimum time in milliseconds between clicks to be considered part of a multi-click sequence (default: 0ms).
 -   `--maxtime <ms>`: Maximum time in milliseconds between clicks to be considered part of a multi-click sequence (default: 500ms).
 -   `-b`, `--batch`: Run in batch mode (no output to console, useful for background operation).
+
+### Hotkeys:
+-   `ALT+SHIFT+P`: Toggle pause/resume copying. Works only while the terminal window running autocopy is focused (active); while working in other applications the hotkey is ignored. While paused the program ignores mouse clicks and other triggers; in TUI mode a `PAUSED` indicator (white text on red background) is shown in the header. Press again to resume.
+-   `Ctrl+C`: Exit the program.
 
 ### Examples:
 1.  **Run with default settings (single click copy, console output):**

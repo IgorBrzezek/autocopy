@@ -5,8 +5,8 @@
 #include <windows.h>
 
 #define APP_AUTHOR "Igor Brzezek"
-#define APP_VERSION "0.0.5"
-#define APP_DATE "30.01.2026"
+#define APP_VERSION "0.0.7"
+#define APP_DATE "14.09.2026"
 #define APP_GITHUB "https://github.com/IgorBrzezek/Auto-Copy"
 
 // Global hook handles
@@ -23,6 +23,12 @@ BOOL bRequireCtrl = FALSE;
 BOOL bCtrl2 = FALSE;
 BOOL bCtrl1 = FALSE;
 int nRequiredClicks = 1;
+
+// Pause state (toggled with ALT+SHIFT+P)
+BOOL bPaused = FALSE;
+
+// Clipboard status text for TUI bottom line
+char szClipboardStatus[1024] = "In clipboard: (none)";
 
 // Statistics and info
 int nTotalTexts = 0;
@@ -85,12 +91,28 @@ void DrawTUIHeader() {
                                         FOREGROUND_RED | FOREGROUND_GREEN |
                                         FOREGROUND_BLUE | FOREGROUND_INTENSITY);
   char line1[512];
-  snprintf(line1, sizeof(line1), " %s v%s | Started: %s (CTRL-Z to stop, CTRL-ENTER to copy)",
+  snprintf(line1, sizeof(line1), " %s v%s | Started: %s (CTRL-Z to stop, CTRL-ENTER to copy, ALT-SHIFT-P to pause)",
            "autocopy", APP_VERSION, szStartTime);
   printf("%-*.*s", width, width, line1);
 
+  // Pause indicator overlay in line 1: white text on red background
+  if (bPaused) {
+    const char *pauseLabel = " PAUSED ";
+    int labelLen = (int)strlen(pauseLabel);
+    int labelStart = width - labelLen;
+    if (labelStart < 0)
+      labelStart = 0;
+    coord.X = (SHORT)labelStart;
+    SetConsoleCursorPosition(hConsole, coord);
+    SetConsoleTextAttribute(hConsole, BACKGROUND_RED | BACKGROUND_INTENSITY |
+                                          FOREGROUND_RED | FOREGROUND_GREEN |
+                                          FOREGROUND_BLUE | FOREGROUND_INTENSITY);
+    printf("%s", pauseLabel);
+  }
+
   // Line 2: Green Info Bar (Arguments)
   coord.Y = 1;
+  coord.X = 0;
   SetConsoleCursorPosition(hConsole, coord);
   SetConsoleTextAttribute(hConsole, BACKGROUND_GREEN | FOREGROUND_RED |
                                         FOREGROUND_GREEN | FOREGROUND_BLUE |
@@ -99,6 +121,7 @@ void DrawTUIHeader() {
 
   // Line 3: Green Stats Bar (Count, Total Chars, Avg)
   coord.Y = 2;
+  coord.X = 0;
   SetConsoleCursorPosition(hConsole, coord);
   double avg = (nTotalTexts > 0) ? (double)nTotalChars / nTotalTexts : 0.0;
   char line3[512];
@@ -116,6 +139,54 @@ void DrawTUIHeader() {
   SetConsoleCursorInfo(hConsole, &cursorInfo);
 }
 
+// Draw clipboard status on the bottom row of the TUI window
+void DrawClipboardStatus() {
+  HANDLE hConsole = GetStdHandle(STD_OUTPUT_HANDLE);
+  CONSOLE_SCREEN_BUFFER_INFO csbi;
+  if (!GetConsoleScreenBufferInfo(hConsole, &csbi))
+    return;
+
+  int width = (int)csbi.dwSize.X;
+  int windowHeight = csbi.srWindow.Bottom - csbi.srWindow.Top + 1;
+  int bottomRow = windowHeight - 1;
+  COORD coord = {0, (SHORT)bottomRow};
+
+  // Clear the row
+  DWORD dwWritten;
+  FillConsoleOutputCharacter(hConsole, ' ', width, coord, &dwWritten);
+  FillConsoleOutputAttribute(hConsole,
+                             FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE,
+                             width, coord, &dwWritten);
+
+  // Truncate status text to fit width, adding "..." if needed
+  char displayLine[1024];
+  int prefixLen = 14; // strlen("In clipboard: ")
+  int maxContent = width - 3 - prefixLen;
+  if (maxContent < 0)
+    maxContent = 0;
+
+  // Get just the content part (skip "In clipboard: " prefix)
+  const char *content = szClipboardStatus + prefixLen;
+  if ((int)strlen(content) > maxContent) {
+    snprintf(displayLine, sizeof(displayLine), "In clipboard: %.*s...", maxContent, content);
+  } else {
+    snprintf(displayLine, sizeof(displayLine), "%s", szClipboardStatus);
+  }
+
+  // Pad to fill width
+  if ((int)strlen(displayLine) < width) {
+    int remaining = width - (int)strlen(displayLine);
+    memset(displayLine + strlen(displayLine), ' ', remaining);
+    displayLine[width] = '\0';
+  }
+
+  // Write in green
+  SetConsoleCursorPosition(hConsole, coord);
+  SetConsoleTextAttribute(hConsole, FOREGROUND_GREEN | FOREGROUND_INTENSITY);
+  printf("%s", displayLine);
+  SetConsoleTextAttribute(hConsole, FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);
+}
+
 // Function to redraw the log area with scrolling support
 void RedrawLogArea() {
   DrawTUIHeader();
@@ -126,12 +197,24 @@ void RedrawLogArea() {
 
   int windowHeight = csbi.srWindow.Bottom - csbi.srWindow.Top + 1;
   int logAreaTop = 3;
-  int logAreaHeight = windowHeight - logAreaTop;
+  int logAreaHeight = windowHeight - logAreaTop - 1;
 
   if (logAreaHeight <= 0)
     return;
 
   int width = (int)csbi.dwSize.X;
+
+  {
+    COORD areaStart = {0, (SHORT)logAreaTop};
+    DWORD dwArea;
+    FillConsoleOutputCharacter(hConsole, ' ',
+                               (DWORD)width * (DWORD)logAreaHeight,
+                               areaStart, &dwArea);
+    FillConsoleOutputAttribute(hConsole,
+                               FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE,
+                               (DWORD)width * (DWORD)logAreaHeight,
+                               areaStart, &dwArea);
+  }
 
   int maxScroll = logPos - logAreaHeight;
   if (maxScroll < 0)
@@ -152,18 +235,17 @@ void RedrawLogArea() {
       char logLine[1024];
       snprintf(logLine, sizeof(logLine), "[%d]: %s", logIdx + 1, logBuffer[logIdx]);
 
-       // Check if this is the selected item and apply white highlight bar
        if (logIdx == selectedIndex) {
-         // White background with black text
          SetConsoleTextAttribute(hConsole, BACKGROUND_RED | BACKGROUND_GREEN | BACKGROUND_BLUE | BACKGROUND_INTENSITY);
        }
        printf("%-*.*s", width, width, logLine);
-       // Reset to default colors
        SetConsoleTextAttribute(hConsole, FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);
     } else {
       printf("%*s", width, "");
     }
   }
+
+  DrawClipboardStatus();
 }
 
 // Function to add a message to the TUI log and handle scrolling
@@ -175,7 +257,7 @@ void AddLogMessage(const char *text) {
 
   int windowHeight = csbi.srWindow.Bottom - csbi.srWindow.Top + 1;
   int logAreaTop = 3;
-  int logAreaHeight = windowHeight - logAreaTop;
+  int logAreaHeight = windowHeight - logAreaTop - 1;
 
   if (logAreaHeight <= 0)
     return;
@@ -232,7 +314,10 @@ void PrintClipboardText() {
       // 1. Write to log if enabled
       WriteToLog(pszText);
 
-      // 2. Handle TUI or Console output
+      // 2. Update clipboard status line (bottom of TUI)
+      snprintf(szClipboardStatus, sizeof(szClipboardStatus), "In clipboard: %s", pszText);
+
+      // 3. Handle TUI or Console output
       if (bTUI) {
         nTotalTexts++;
         nTotalChars += (long long)strlen(pszText);
@@ -283,8 +368,16 @@ void SendCtrlC() {
 
 // Thread wrapper for delayed copy execution
 DWORD WINAPI CopyThread(LPVOID lpParam) {
+  // Guard against paused state (should not run while paused)
+  if (bPaused)
+    return 0;
+
   // Short delay to allow the system/app to process button release
   Sleep(200);
+
+  // Also check after the delay - pause may have been toggled meanwhile
+  if (bPaused)
+    return 0;
 
   // SAFETY CHECK:
   // Get the process ID of the currently active window
@@ -317,7 +410,7 @@ DWORD WINAPI CopyThread(LPVOID lpParam) {
 // Low-level mouse hook procedure
 LRESULT CALLBACK LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
   if (nCode == HC_ACTION) {
-    if (wParam == WM_LBUTTONUP) {
+    if (wParam == WM_LBUTTONUP && !bPaused) {
       DWORD dwCurrentTime = GetTickCount();
       DWORD dwDiff = dwCurrentTime - dwLastClickTime;
 
@@ -361,11 +454,61 @@ LRESULT CALLBACK LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
 
 // Low-level keyboard hook procedure to catch CTRL+Z for exit (only if active)
 // Also handles scrolling keys for TUI mode
+// Also handles ALT+SHIFT+P to toggle pause
 LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
   if (nCode == HC_ACTION) {
+    KBDLLHOOKSTRUCT *pKbdStruct = (KBDLLHOOKSTRUCT *)lParam;
+    static BOOL bPKeyDown = FALSE;
+
+    // Track P key up/down state to prevent auto-repeat toggling
+    if (pKbdStruct->vkCode == 'P') {
+      if (wParam == WM_KEYUP || wParam == WM_SYSKEYUP) {
+        if (bPKeyDown) {
+          bPKeyDown = FALSE;
+          // Re-consume key-up for ALT+SHIFT+P so app doesn't see stray P
+          if ((GetAsyncKeyState(VK_MENU) & 0x8000) &&
+              (GetAsyncKeyState(VK_SHIFT) & 0x8000)) {
+            return 1;
+          }
+        }
+        // Otherwise fall through to CallNextHookEx for a normal 'P'
+      }
+    }
+
     if (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN) {
-      KBDLLHOOKSTRUCT *pKbdStruct = (KBDLLHOOKSTRUCT *)lParam;
-      
+      // Handle ALT+SHIFT+P to toggle pause (works globally)
+      if (pKbdStruct->vkCode == 'P') {
+        if ((GetAsyncKeyState(VK_MENU) & 0x8000) &&
+            (GetAsyncKeyState(VK_SHIFT) & 0x8000)) {
+          if (!bPKeyDown) {
+            bPKeyDown = TRUE;
+            bPaused = !bPaused;
+            if (bTUI) {
+              RedrawLogArea();
+            } else {
+              if (bPaused)
+                printf("\n*** PAUSED: Press ALT+SHIFT+P to resume ***\n");
+              else
+                printf("\n*** RESUMED: Press ALT+SHIFT+P to pause again ***\n");
+            }
+          }
+          return 1; // Consume the key, do not forward it
+        }
+      }
+
+      // Ignore TUI/exit handling keys while paused (only when console is active)
+      if (bPaused && GetForegroundWindow() == GetConsoleWindow()) {
+        if (pKbdStruct->vkCode == 'Z' ||
+            pKbdStruct->vkCode == VK_UP ||
+            pKbdStruct->vkCode == VK_DOWN ||
+            pKbdStruct->vkCode == 'U' ||
+            pKbdStruct->vkCode == 'D' ||
+            pKbdStruct->vkCode == VK_RETURN) {
+          // Do not process exit/scroll/copy keys while paused
+          return 1;
+        }
+      }
+
       // Handle CTRL+Z for exit
       if (pKbdStruct->vkCode == 'Z') {
         if (GetAsyncKeyState(VK_CONTROL) & 0x8000) {
@@ -380,9 +523,9 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
          HANDLE hConsole = GetStdHandle(STD_OUTPUT_HANDLE);
          CONSOLE_SCREEN_BUFFER_INFO csbi;
          if (GetConsoleScreenBufferInfo(hConsole, &csbi)) {
-           int windowHeight = csbi.srWindow.Bottom - csbi.srWindow.Top + 1;
-           int logAreaTop = 3;
-           int logAreaHeight = windowHeight - logAreaTop;
+int windowHeight = csbi.srWindow.Bottom - csbi.srWindow.Top + 1;
+  int logAreaTop = 3;
+  int logAreaHeight = windowHeight - logAreaTop - 1;
            
            // Calculate max scroll offset
            int maxScroll = (logPos > logAreaHeight) ? (logPos - logAreaHeight) : 0;
@@ -453,7 +596,7 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
 
 // Short help - program info and options in one line
 void ShowShortHelp(const char *progName) {
-   printf("autocopy v%s | Author: %s | Date: %s | Usage: %s [--tui|--showtext] [--1click|--2click|--3click] [--alt|--ctrl] [--ctrl1] [--ctrl2] [--mintime MS] [--maxtime MS] [--maxline N] [--maxlinebuffer M] [--log FILE] [--help] [--version] [--force]\n",
+   printf("autocopy v%s | Author: %s | Date: %s | Usage: %s [--tui|--showtext] [--1click|--2click|--3click] [--alt|--ctrl] [--ctrl1] [--ctrl2] [--mintime MS] [--maxtime MS] [--maxline N] [--maxlinebuffer M] [--log FILE] [--help] [--version] [--force] | Hotkeys: ALT+SHIFT+P pause/resume, CTRL+Z exit\n",
            APP_VERSION, APP_AUTHOR, APP_DATE, progName);
 }
 
@@ -462,7 +605,8 @@ void ShowDetailedHelp(const char *progName) {
    printf("autocopy v%s\n", APP_VERSION);
    printf("Author: %s\n", APP_AUTHOR);
    printf("Date: %s\n", APP_DATE);
-   printf("Exit: CTRL+Z (captured only when window is active) or close window\n\n");
+   printf("Exit: CTRL+Z (captured only when window is active) or close window\n");
+   printf("Pause: ALT+SHIFT+P (toggles copying on/off, works globally)\n\n");
    printf("\nUsage: %s [options]\n\n", progName);
    
    // Display modes section
@@ -501,7 +645,12 @@ void ShowDetailedHelp(const char *progName) {
    printf("HELP AND INFORMATION:\n");
    printf("  -h                   Show short help (program info only)\n");
    printf("  --help               Show this detailed help with all options\n");
-   printf("  --version            Show version information\n");
+   printf("  --version            Show version information\n\n");
+
+   // Hotkeys section
+   printf("HOTKEYS:\n");
+   printf("  ALT+SHIFT+P          Toggle pause/resume (works globally)\n");
+   printf("  CTRL+Z               Exit program (when console window is active)\n");
 }
 
 int main(int argc, char *argv[]) {
@@ -617,6 +766,7 @@ int main(int argc, char *argv[]) {
    printf("Select text with mouse in OTHER windows to copy automatically "
           "(Ctrl+C).\n");
    printf("Clicking this window is safe.\n");
+   printf("Press ALT+SHIFT+P to pause/resume copying.\n");
    printf("Close this window to exit. (CTRL-Z)\n");
    if (bShowText) {
      printf("Clipboard monitoring enabled (--showtext).\n");
@@ -636,6 +786,7 @@ int main(int argc, char *argv[]) {
 
     system("cls"); // Clear screen for TUI
     DrawTUIHeader();
+    DrawClipboardStatus();
   }
 
   // Install low-level mouse hook
