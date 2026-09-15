@@ -1,4 +1,4 @@
-# autocopy (Linux/X11)
+# autocopy (Linux/X11) v0.0.8
 
 ## Purpose
 `autocopy` is a utility for Linux (X11) that automates the process of copying selected text to the clipboard. It monitors mouse clicks and keyboard modifier keys (Alt, Ctrl) to automatically trigger a "copy" action (simulating Ctrl+C) on selected text, making it quicker to grab text from applications without explicit selection and copy commands. It also features a Terminal User Interface (TUI) for logging copied text.

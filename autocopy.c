@@ -2,10 +2,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 #include <windows.h>
 
 #define APP_AUTHOR "Igor Brzezek"
-#define APP_VERSION "0.0.7"
+#define APP_VERSION "0.0.8"
 #define APP_DATE "14.09.2026"
 #define APP_GITHUB "https://github.com/IgorBrzezek/Auto-Copy"
 
@@ -24,8 +25,26 @@ BOOL bCtrl2 = FALSE;
 BOOL bCtrl1 = FALSE;
 int nRequiredClicks = 1;
 
+// Config file (autocopy.cfg) support
+#define CFG_MAX_LINE 512
+BOOL bConfigFileFound = FALSE;
+char szConfigFilePath[MAX_PATH] = {0};
+
+// Configurable hotkeys (defaults match current built-in behavior)
+// Each hotkey: base key name + required modifier bits.
+// Modifier bits: 1=CTRL, 2=ALT, 4=SHIFT  (computed from "CTRL", "ALT", "SHIFT")
+WORD wKeyExitVk = 'Z';          // CTRL+Z : exit
+WORD wKeyExitMods = 1;          // CTRL
+WORD wKeyCopyVk = VK_RETURN;    // CTRL+ENTER : copy selected TUI line
+WORD wKeyCopyMods = 1;          // CTRL
+WORD wKeyPauseVk = 'P';         // ALT+SHIFT+P : pause/resume
+WORD wKeyPauseMods = 2 | 4;     // ALT + SHIFT
+
 // Pause state (toggled with ALT+SHIFT+P)
 BOOL bPaused = FALSE;
+
+// Set when autocopy.cfg contains FORCE=true (recognized in main())
+BOOL g_bForceFromCfg = FALSE;
 
 // Clipboard status text for TUI bottom line
 char szClipboardStatus[1024] = "In clipboard: (none)";
@@ -71,6 +90,210 @@ DWORD dwMaxTime = 0; // Will be set to GetDoubleClickTime() if 0
 int nClickCount = 0;
 DWORD dwLastClickTime = 0;
 
+// ---------------------------------------------------------------------------
+// autocopy.cfg support.
+// The program looks for autocopy.cfg first in the executable directory, then
+// in the current working directory. If found, the options in it are applied
+// on top of the built-in defaults; command-line options still win over the
+// config file. If not found, built-in defaults are used exactly as before.
+// ---------------------------------------------------------------------------
+
+// Hotkey modifier bits
+#define HK_CTRL 1
+#define HK_ALT 2
+#define HK_SHIFT 4
+// key == 0 means the ENTER/RETURN key
+
+typedef struct {
+  WORD mods;
+  char key; // 'A'..'Z' or 0 for ENTER
+} HotkeyParsed;
+
+static void TrimWhitespace(char *s) {
+  char *e = s + strlen(s);
+  while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' ||
+                   e[-1] == '\n'))
+    *--e = '\0';
+  char *p = s;
+  while (*p == ' ' || *p == '\t')
+    p++;
+  if (p != s)
+    memmove(s, p, strlen(p) + 1);
+}
+
+static void UpperStr(char *s) {
+  for (; *s; s++)
+    *s = (char)toupper((unsigned char)*s);
+}
+
+static BOOL ParseBoolValue(const char *v) {
+  char buf[16];
+  strncpy(buf, v, sizeof(buf) - 1);
+  buf[sizeof(buf) - 1] = '\0';
+  UpperStr(buf);
+  return (strcmp(buf, "1") == 0 || strcmp(buf, "TRUE") == 0 ||
+          strcmp(buf, "YES") == 0 || strcmp(buf, "ON") == 0);
+}
+
+// Parses strings like "CTRL-Z", "CTRL+RETURN", "ALT-SHIFT-P".
+static BOOL ParseHotkey(const char *value, HotkeyParsed *out) {
+  char buf[64];
+  strncpy(buf, value, sizeof(buf) - 1);
+  buf[sizeof(buf) - 1] = '\0';
+  UpperStr(buf);
+
+  out->mods = 0;
+  out->key = 0;
+
+  // Tokenize on '-' and '+'
+  char *tok = strtok(buf, "-+");
+  while (tok) {
+    if (strcmp(tok, "CTRL") == 0 || strcmp(tok, "CONTROL") == 0 ||
+        strcmp(tok, "CONTROL_L") == 0) {
+      out->mods |= HK_CTRL;
+    } else if (strcmp(tok, "ALT") == 0 || strcmp(tok, "ALT_L") == 0) {
+      out->mods |= HK_ALT;
+    } else if (strcmp(tok, "SHIFT") == 0 || strcmp(tok, "SHIFT_L") == 0) {
+      out->mods |= HK_SHIFT;
+    } else if (strcmp(tok, "ENTER") == 0 || strcmp(tok, "RETURN") == 0 ||
+               strcmp(tok, "CR") == 0) {
+      out->key = 0;
+    } else if (strlen(tok) == 1 && tok[0] >= 'A' && tok[0] <= 'Z') {
+      out->key = tok[0];
+    } else {
+      return FALSE; // unknown token
+    }
+    tok = strtok(NULL, "-+");
+  }
+  return out->key != 0 || (out->mods != 0); // require at least a key or mods
+}
+
+static void LoadConfigFile(void) {
+  FILE *f = NULL;
+  char path[MAX_PATH];
+
+  // 1) Same directory as the executable.
+  if (GetModuleFileNameA(NULL, path, MAX_PATH) > 0) {
+    char *slash = strrchr(path, '\\');
+    if (!slash)
+      slash = strrchr(path, '/');
+    if (slash) {
+      strcpy(slash + 1, "autocopy.cfg");
+      f = fopen(path, "r");
+    }
+  }
+  // 2) Current working directory.
+  if (!f) {
+    _snprintf(path, MAX_PATH, "autocopy.cfg");
+    f = fopen(path, "r");
+  }
+  if (!f)
+    return;
+
+  bConfigFileFound = TRUE;
+  strncpy(szConfigFilePath, path, MAX_PATH - 1);
+
+  char line[CFG_MAX_LINE];
+  while (fgets(line, sizeof(line), f)) {
+    TrimWhitespace(line);
+    if (line[0] == '\0' || line[0] == '#' || line[0] == ';')
+      continue;
+    char *eq = strchr(line, '=');
+    if (!eq)
+      continue;
+    *eq = '\0';
+    char key[CFG_MAX_LINE / 2];
+    char val[CFG_MAX_LINE / 2];
+    strncpy(key, line, sizeof(key) - 1);
+    key[sizeof(key) - 1] = '\0';
+    strncpy(val, eq + 1, sizeof(val) - 1);
+    val[sizeof(val) - 1] = '\0';
+    TrimWhitespace(key);
+    TrimWhitespace(val);
+    UpperStr(key);
+
+    if (strcmp(key, "SHOWTEXT") == 0) {
+      bShowText = ParseBoolValue(val);
+    } else if (strcmp(key, "TUI") == 0) {
+      bTUI = ParseBoolValue(val);
+    } else if (strcmp(key, "CLICKS") == 0) {
+      nRequiredClicks = atoi(val);
+      if (nRequiredClicks < 1) nRequiredClicks = 1;
+      if (nRequiredClicks > 3) nRequiredClicks = 3;
+    } else if (strcmp(key, "REQUIRE_ALT") == 0) {
+      bRequireAlt = ParseBoolValue(val);
+      if (bRequireAlt)
+        bRequireCtrl = FALSE;
+    } else if (strcmp(key, "REQUIRE_CTRL") == 0) {
+      bRequireCtrl = ParseBoolValue(val);
+      if (bRequireCtrl)
+        bRequireAlt = FALSE;
+    } else if (strcmp(key, "CTRL1") == 0) {
+      bCtrl1 = ParseBoolValue(val);
+    } else if (strcmp(key, "CTRL2") == 0) {
+      bCtrl2 = ParseBoolValue(val);
+    } else if (strcmp(key, "MINTIME") == 0) {
+      dwMinTime = (DWORD)atoi(val);
+    } else if (strcmp(key, "MAXTIME") == 0) {
+      dwMaxTime = (DWORD)atoi(val);
+    } else if (strcmp(key, "LOG") == 0) {
+      strncpy(szLogFile, val, MAX_PATH - 1);
+    } else if (strcmp(key, "MAXLINE") == 0) {
+      maxLines = atoi(val);
+      if (maxLines < 10) maxLines = 10;
+      if (maxLines > 100000) maxLines = 100000;
+    } else if (strcmp(key, "MAXLINEBUFFER") == 0) {
+      maxLineBuffer = atoi(val);
+      if (maxLineBuffer < 256) maxLineBuffer = 256;
+      if (maxLineBuffer > 1048576) maxLineBuffer = 1048576;
+    } else if (strcmp(key, "STOP_HOTKEY") == 0 || strcmp(key, "EXIT_HOTKEY") == 0) {
+      HotkeyParsed hk;
+      if (ParseHotkey(val, &hk)) {
+        wKeyExitVk = (hk.key == 0) ? VK_RETURN : (WORD)hk.key;
+        wKeyExitMods = hk.mods;
+      }
+    } else if (strcmp(key, "COPY_HOTKEY") == 0) {
+      HotkeyParsed hk;
+      if (ParseHotkey(val, &hk)) {
+        wKeyCopyVk = (hk.key == 0) ? VK_RETURN : (WORD)hk.key;
+        wKeyCopyMods = hk.mods;
+      }
+    } else if (strcmp(key, "PAUSE_HOTKEY") == 0) {
+      HotkeyParsed hk;
+      if (ParseHotkey(val, &hk)) {
+        wKeyPauseVk = (hk.key == 0) ? VK_RETURN : (WORD)hk.key;
+        wKeyPauseMods = hk.mods;
+      }
+    } else if (strcmp(key, "FORCE") == 0) {
+      g_bForceFromCfg = ParseBoolValue(val);
+    }
+  }
+  fclose(f);
+}
+
+// Returns TRUE if the currently pressed modifier state matches the given bits.
+static BOOL AreModsPressed(WORD mods) {
+  if ((mods & HK_CTRL) && !(GetAsyncKeyState(VK_CONTROL) & 0x8000))
+    return FALSE;
+  if ((mods & HK_ALT) && !(GetAsyncKeyState(VK_MENU) & 0x8000))
+    return FALSE;
+  if ((mods & HK_SHIFT) && !(GetAsyncKeyState(VK_SHIFT) & 0x8000))
+    return FALSE;
+  return TRUE;
+}
+
+// Builds a display string like "CTRL-Z" / "CTRL-ENTER" / "ALT-SHIFT-P".
+static void HotkeyToText(WORD vk, WORD mods, char *out, size_t outSize) {
+  out[0] = '\0';
+  if (mods & HK_CTRL) strncat(out, "CTRL-", outSize - strlen(out) - 1);
+  if (mods & HK_ALT) strncat(out, "ALT-", outSize - strlen(out) - 1);
+  if (mods & HK_SHIFT) strncat(out, "SHIFT-", outSize - strlen(out) - 1);
+  if (vk == VK_RETURN)
+    strncat(out, "ENTER", outSize - strlen(out) - 1);
+  else
+    snprintf(out + strlen(out), outSize - strlen(out), "%c", (int)vk);
+}
+
 // Function to draw or update the TUI header
 void DrawTUIHeader() {
   HANDLE hConsole = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -91,8 +314,12 @@ void DrawTUIHeader() {
                                         FOREGROUND_RED | FOREGROUND_GREEN |
                                         FOREGROUND_BLUE | FOREGROUND_INTENSITY);
   char line1[512];
-  snprintf(line1, sizeof(line1), " %s v%s | Started: %s (CTRL-Z to stop, CTRL-ENTER to copy, ALT-SHIFT-P to pause)",
-           "autocopy", APP_VERSION, szStartTime);
+  char szStopText[32], szCopyText[32], szPauseText[32];
+  HotkeyToText(wKeyExitVk, wKeyExitMods, szStopText, sizeof(szStopText));
+  HotkeyToText(wKeyCopyVk, wKeyCopyMods, szCopyText, sizeof(szCopyText));
+  HotkeyToText(wKeyPauseVk, wKeyPauseMods, szPauseText, sizeof(szPauseText));
+  snprintf(line1, sizeof(line1), " %s v%s | Started: %s (%s to stop, %s to copy, %s to pause)",
+           "autocopy", APP_VERSION, szStartTime, szStopText, szCopyText, szPauseText);
   printf("%-*.*s", width, width, line1);
 
   // Pause indicator overlay in line 1: white text on red background
@@ -151,11 +378,13 @@ void DrawClipboardStatus() {
   int bottomRow = windowHeight - 1;
   COORD coord = {0, (SHORT)bottomRow};
 
-  // Clear the row
+  // Clear the row (blue background, matching the header line)
   DWORD dwWritten;
   FillConsoleOutputCharacter(hConsole, ' ', width, coord, &dwWritten);
   FillConsoleOutputAttribute(hConsole,
-                             FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE,
+                             BACKGROUND_BLUE | BACKGROUND_INTENSITY |
+                               FOREGROUND_RED | FOREGROUND_GREEN |
+                               FOREGROUND_BLUE | FOREGROUND_INTENSITY,
                              width, coord, &dwWritten);
 
   // Truncate status text to fit width, adding "..." if needed
@@ -180,11 +409,73 @@ void DrawClipboardStatus() {
     displayLine[width] = '\0';
   }
 
-  // Write in green
+  // Write in white on blue background (same style as header line)
   SetConsoleCursorPosition(hConsole, coord);
-  SetConsoleTextAttribute(hConsole, FOREGROUND_GREEN | FOREGROUND_INTENSITY);
+  SetConsoleTextAttribute(hConsole,
+                          BACKGROUND_BLUE | BACKGROUND_INTENSITY |
+                            FOREGROUND_RED | FOREGROUND_GREEN |
+                            FOREGROUND_BLUE | FOREGROUND_INTENSITY);
   printf("%s", displayLine);
   SetConsoleTextAttribute(hConsole, FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);
+}
+
+// Map an absolute log index to the physical slot inside the ring buffer.
+// Returns -1 when the index is no longer stored (scrolled off the buffer).
+int LogPhysicalIndex(int absIdx) {
+  int phys;
+  if (logPos <= maxLines)
+    phys = absIdx;
+  else
+    phys = absIdx - (logPos - maxLines);
+  if (phys < 0 || phys >= maxLines)
+    return -1;
+  return phys;
+}
+
+// Update the bottom-of-TUI clipboard status line from arbitrary content.
+// Only the first line of the text is kept; screen-width truncation with
+// "..." is applied later by DrawClipboardStatus().
+void SetClipboardStatusText(const char *text) {
+  char single[1024];
+  int n = 0;
+  if (text) {
+    for (const char *p = text; *p && n < (int)sizeof(single) - 1; p++) {
+      if (*p == '\r' || *p == '\n')
+        break;
+      single[n++] = *p;
+    }
+  }
+  single[n] = '\0';
+  snprintf(szClipboardStatus, sizeof(szClipboardStatus), "In clipboard: %s", single);
+}
+
+// Copy the currently selected TUI log entry to the clipboard and show it on
+// the bottom status line (single line, truncated to the window width).
+void CopySelectedToClipboard() {
+  int physIdx = LogPhysicalIndex(selectedIndex);
+  if (physIdx < 0 || logBuffer[physIdx] == NULL)
+    return;
+
+  // Clear clipboard and copy selected text
+  if (OpenClipboard(NULL)) {
+    EmptyClipboard();
+
+    size_t textLen = strlen(logBuffer[physIdx]);
+    HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, textLen + 1);
+    if (hMem) {
+      char *pMem = (char *)GlobalLock(hMem);
+      if (pMem) {
+        strcpy(pMem, logBuffer[physIdx]);
+        GlobalUnlock(hMem);
+        SetClipboardData(CF_TEXT, hMem);
+      }
+    }
+    CloseClipboard();
+  }
+
+  // Show the copied text on the bottom status line
+  SetClipboardStatusText(logBuffer[physIdx]);
+  DrawClipboardStatus();
 }
 
 // Function to redraw the log area with scrolling support
@@ -231,9 +522,10 @@ void RedrawLogArea() {
     SetConsoleCursorPosition(hConsole, coord);
 
     int logIdx = startIdx + i;
-    if (logIdx >= 0 && logIdx < logPos && logBuffer[logIdx] != NULL) {
+    int physIdx = LogPhysicalIndex(logIdx);
+    if (physIdx >= 0 && logBuffer[physIdx] != NULL) {
       char logLine[1024];
-      snprintf(logLine, sizeof(logLine), "[%d]: %s", logIdx + 1, logBuffer[logIdx]);
+      snprintf(logLine, sizeof(logLine), "[%d]: %s", logIdx + 1, logBuffer[physIdx]);
 
        if (logIdx == selectedIndex) {
          SetConsoleTextAttribute(hConsole, BACKGROUND_RED | BACKGROUND_GREEN | BACKGROUND_BLUE | BACKGROUND_INTENSITY);
@@ -315,7 +607,7 @@ void PrintClipboardText() {
       WriteToLog(pszText);
 
       // 2. Update clipboard status line (bottom of TUI)
-      snprintf(szClipboardStatus, sizeof(szClipboardStatus), "In clipboard: %s", pszText);
+      SetClipboardStatusText(pszText);
 
       // 3. Handle TUI or Console output
       if (bTUI) {
@@ -460,14 +752,13 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
     KBDLLHOOKSTRUCT *pKbdStruct = (KBDLLHOOKSTRUCT *)lParam;
     static BOOL bPKeyDown = FALSE;
 
-    // Track P key up/down state to prevent auto-repeat toggling
-    if (pKbdStruct->vkCode == 'P') {
+    // Track pause key up/down state to prevent auto-repeat toggling
+    if (pKbdStruct->vkCode == wKeyPauseVk) {
       if (wParam == WM_KEYUP || wParam == WM_SYSKEYUP) {
         if (bPKeyDown) {
           bPKeyDown = FALSE;
           // Re-consume key-up for ALT+SHIFT+P so app doesn't see stray P
-          if ((GetAsyncKeyState(VK_MENU) & 0x8000) &&
-              (GetAsyncKeyState(VK_SHIFT) & 0x8000)) {
+          if (AreModsPressed(wKeyPauseMods)) {
             return 1;
           }
         }
@@ -476,20 +767,23 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
     }
 
     if (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN) {
-      // Handle ALT+SHIFT+P to toggle pause (works globally)
-      if (pKbdStruct->vkCode == 'P') {
-        if ((GetAsyncKeyState(VK_MENU) & 0x8000) &&
-            (GetAsyncKeyState(VK_SHIFT) & 0x8000)) {
+      // Handle pause hotkey to toggle pause (works globally)
+      if (pKbdStruct->vkCode == wKeyPauseVk) {
+        if (AreModsPressed(wKeyPauseMods)) {
           if (!bPKeyDown) {
             bPKeyDown = TRUE;
             bPaused = !bPaused;
             if (bTUI) {
               RedrawLogArea();
             } else {
+              char szPauseKey[32];
+              HotkeyToText(wKeyPauseVk, wKeyPauseMods, szPauseKey,
+                           sizeof(szPauseKey));
               if (bPaused)
-                printf("\n*** PAUSED: Press ALT+SHIFT+P to resume ***\n");
+                printf("\n*** PAUSED: Press %s to resume ***\n", szPauseKey);
               else
-                printf("\n*** RESUMED: Press ALT+SHIFT+P to pause again ***\n");
+                printf("\n*** RESUMED: Press %s to pause again ***\n",
+                       szPauseKey);
             }
           }
           return 1; // Consume the key, do not forward it
@@ -498,20 +792,20 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
 
       // Ignore TUI/exit handling keys while paused (only when console is active)
       if (bPaused && GetForegroundWindow() == GetConsoleWindow()) {
-        if (pKbdStruct->vkCode == 'Z' ||
+        if (pKbdStruct->vkCode == wKeyExitVk ||
             pKbdStruct->vkCode == VK_UP ||
             pKbdStruct->vkCode == VK_DOWN ||
             pKbdStruct->vkCode == 'U' ||
             pKbdStruct->vkCode == 'D' ||
-            pKbdStruct->vkCode == VK_RETURN) {
+            pKbdStruct->vkCode == wKeyCopyVk) {
           // Do not process exit/scroll/copy keys while paused
           return 1;
         }
       }
 
-      // Handle CTRL+Z for exit
-      if (pKbdStruct->vkCode == 'Z') {
-        if (GetAsyncKeyState(VK_CONTROL) & 0x8000) {
+      // Handle exit hotkey
+      if (pKbdStruct->vkCode == wKeyExitVk) {
+        if (AreModsPressed(wKeyExitMods)) {
           if (GetForegroundWindow() == GetConsoleWindow()) {
             PostQuitMessage(0);
           }
@@ -563,30 +857,13 @@ int windowHeight = csbi.srWindow.Bottom - csbi.srWindow.Top + 1;
              return 0;
            }
            
-           // Handle CTRL+ENTER to copy selected item to clipboard
-           if (pKbdStruct->vkCode == VK_RETURN) {
-             if (GetAsyncKeyState(VK_CONTROL) & 0x8000) {
-               if (selectedIndex >= 0 && selectedIndex < logPos && logBuffer[selectedIndex] != NULL) {
-                 // Clear clipboard and copy selected text
-                 if (OpenClipboard(NULL)) {
-                   EmptyClipboard();
-                   
-                   size_t textLen = strlen(logBuffer[selectedIndex]);
-                   HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, textLen + 1);
-                   if (hMem) {
-                     char *pMem = (char *)GlobalLock(hMem);
-                     if (pMem) {
-                       strcpy(pMem, logBuffer[selectedIndex]);
-                       GlobalUnlock(hMem);
-                       SetClipboardData(CF_TEXT, hMem);
-                     }
-                   }
-                   CloseClipboard();
-                 }
-               }
-               return 0;
-             }
-           }
+// Handle copy hotkey (default CTRL+ENTER) to copy selected item to clipboard
+            if (pKbdStruct->vkCode == wKeyCopyVk) {
+              if (AreModsPressed(wKeyCopyMods)) {
+                CopySelectedToClipboard();
+                return 0;
+              }
+            }
          }
        }
     }
@@ -596,8 +873,14 @@ int windowHeight = csbi.srWindow.Bottom - csbi.srWindow.Top + 1;
 
 // Short help - program info and options in one line
 void ShowShortHelp(const char *progName) {
-   printf("autocopy v%s | Author: %s | Date: %s | Usage: %s [--tui|--showtext] [--1click|--2click|--3click] [--alt|--ctrl] [--ctrl1] [--ctrl2] [--mintime MS] [--maxtime MS] [--maxline N] [--maxlinebuffer M] [--log FILE] [--help] [--version] [--force] | Hotkeys: ALT+SHIFT+P pause/resume, CTRL+Z exit\n",
-           APP_VERSION, APP_AUTHOR, APP_DATE, progName);
+   printf("autocopy v%s | Author: %s | Date: %s | Usage: %s [--tui|--showtext] [--1click|--2click|--3click] [--alt|--ctrl] [--ctrl1] [--ctrl2] [--mintime MS] [--maxtime MS] [--maxline N] [--maxlinebuffer M] [--log FILE] [--help] [--version] [--force]\n",
+            APP_VERSION, APP_AUTHOR, APP_DATE, progName);
+   char szExitKey[32], szCopyKey[32], szPauseKey[32];
+   HotkeyToText(wKeyExitVk, wKeyExitMods, szExitKey, sizeof(szExitKey));
+   HotkeyToText(wKeyCopyVk, wKeyCopyMods, szCopyKey, sizeof(szCopyKey));
+   HotkeyToText(wKeyPauseVk, wKeyPauseMods, szPauseKey, sizeof(szPauseKey));
+   printf("Hotkeys: %s pause/resume, %s copy selected TUI line, %s exit\n",
+          szPauseKey, szCopyKey, szExitKey);
 }
 
 // Detailed help - organized by category
@@ -605,8 +888,12 @@ void ShowDetailedHelp(const char *progName) {
    printf("autocopy v%s\n", APP_VERSION);
    printf("Author: %s\n", APP_AUTHOR);
    printf("Date: %s\n", APP_DATE);
-   printf("Exit: CTRL+Z (captured only when window is active) or close window\n");
-   printf("Pause: ALT+SHIFT+P (toggles copying on/off, works globally)\n\n");
+   char szExitKey[32], szCopyKey[32], szPauseKey[32];
+   HotkeyToText(wKeyExitVk, wKeyExitMods, szExitKey, sizeof(szExitKey));
+   HotkeyToText(wKeyCopyVk, wKeyCopyMods, szCopyKey, sizeof(szCopyKey));
+   HotkeyToText(wKeyPauseVk, wKeyPauseMods, szPauseKey, sizeof(szPauseKey));
+   printf("Exit: %s (captured only when window is active) or close window\n", szExitKey);
+   printf("Pause: %s (toggles copying on/off, works globally)\n\n", szPauseKey);
    printf("\nUsage: %s [options]\n\n", progName);
    
    // Display modes section
@@ -649,13 +936,29 @@ void ShowDetailedHelp(const char *progName) {
 
    // Hotkeys section
    printf("HOTKEYS:\n");
-   printf("  ALT+SHIFT+P          Toggle pause/resume (works globally)\n");
-   printf("  CTRL+Z               Exit program (when console window is active)\n");
+   printf("  %s          Toggle pause/resume (works globally)\n", szPauseKey);
+   printf("  %s          Copy selected TUI line to clipboard\n", szCopyKey);
+   printf("  %s          Exit program (when console window is active)\n", szExitKey);
+
+   // Config file section
+   printf("\nCONFIGURATION:\n");
+   printf("  A config file autocopy.cfg (program folder or current directory)\n");
+   printf("  can set all options and hotkey combinations:\n");
+   printf("    STOP_HOTKEY    e.g. CTRL-Z\n");
+   printf("    COPY_HOTKEY    e.g. CTRL-ENTER\n");
+   printf("    PAUSE_HOTKEY   e.g. ALT-SHIFT-P\n");
+   printf("    SHOWTEXT, TUI, CLICKS, REQUIRE_ALT, REQUIRE_CTRL, CTRL1, CTRL2,\n");
+   printf("    MINTIME, MAXTIME, LOG, MAXLINE, MAXLINEBUFFER, FORCE\n");
+   printf("  If the file is missing, built-in defaults are used.\n");
+   printf("  Command line options override values loaded from the config file.\n");
 }
 
 int main(int argc, char *argv[]) {
+   // Load options from autocopy.cfg if present (CLI args override afterwards)
+   LoadConfigFile();
+
    // Check for --force option to ignore mutex check
-   BOOL bForce = FALSE;
+   BOOL bForce = g_bForceFromCfg;
    for (int i = 1; i < argc; i++) {
      if (strcmp(argv[i], "--force") == 0) {
        bForce = TRUE;
@@ -683,8 +986,9 @@ int main(int argc, char *argv[]) {
      return 1;
    }
 
-   // Initialize default max time
-   dwMaxTime = GetDoubleClickTime();
+   // Initialize default max time if not set by config file
+   if (dwMaxTime == 0)
+     dwMaxTime = GetDoubleClickTime();
 
     for (int i = 1; i < argc; i++) {
       if (strcmp(argv[i], "-h") == 0) {
@@ -759,6 +1063,8 @@ int main(int argc, char *argv[]) {
    }
 
    printf("autocopy started.\n");
+   if (bConfigFileFound)
+     printf("Config file loaded: %s\n", szConfigFilePath);
    printf("Settings: %d click(s)%s%s\n", nRequiredClicks,
           bRequireAlt ? " + Left Alt" : "", bRequireCtrl ? " + Left Ctrl" : "");
    printf("Timing: Min %lu ms, Max %lu ms\n", dwMinTime, dwMaxTime);
@@ -766,8 +1072,13 @@ int main(int argc, char *argv[]) {
    printf("Select text with mouse in OTHER windows to copy automatically "
           "(Ctrl+C).\n");
    printf("Clicking this window is safe.\n");
-   printf("Press ALT+SHIFT+P to pause/resume copying.\n");
-   printf("Close this window to exit. (CTRL-Z)\n");
+   {
+     char szExitKey[32], szPauseKey[32];
+     HotkeyToText(wKeyExitVk, wKeyExitMods, szExitKey, sizeof(szExitKey));
+     HotkeyToText(wKeyPauseVk, wKeyPauseMods, szPauseKey, sizeof(szPauseKey));
+     printf("Press %s to pause/resume copying.\n", szPauseKey);
+     printf("Close this window or press %s to exit.\n", szExitKey);
+   }
    if (bShowText) {
      printf("Clipboard monitoring enabled (--showtext).\n");
    }
@@ -815,7 +1126,8 @@ int main(int argc, char *argv[]) {
 
    // Clean up log buffer memory
    if (logBuffer != NULL) {
-     for (int i = 0; i < logPos; i++) {
+     int physCount = (logPos > maxLines) ? maxLines : logPos;
+     for (int i = 0; i < physCount; i++) {
        if (logBuffer[i] != NULL) {
          free(logBuffer[i]);
        }

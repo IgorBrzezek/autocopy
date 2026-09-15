@@ -1,4 +1,4 @@
-# autocopy v0.0.7
+# autocopy v0.0.8
 
 
 ## Purpose
@@ -338,7 +338,7 @@ gcc autocopy.c -o autocopy.exe -lkernel32 -luser32 -lgdi32 -static
 ## 📄 License & Information
 
 - **Author**: Igor Brzezek
-- **Version**: 0.0.7
+- **Version**: 0.0.8
 - **Date**: 14.09.2026
 - **Target OS**: Windows (XP SP3+)
 - **Source Code**: [GitHub - IgorBrzezek/Auto-Copy](https://github.com/IgorBrzezek/Auto-Copy)

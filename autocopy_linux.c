@@ -15,8 +15,9 @@
 #include <sys/ioctl.h>
 #include <termios.h>
 #include <signal.h>
+#include <ctype.h>
 
-#define APP_VERSION "0.0.7-linux"
+#define APP_VERSION "0.0.8-linux"
 #define APP_AUTHOR "Igor Brzezek"
 #define APP_DATE "14.09.2026"
 #define MAX_PATH 260
@@ -77,6 +78,219 @@ pthread_mutex_t ctrlKeyMutex = PTHREAD_MUTEX_INITIALIZER;
 struct termios g_original_termios;
 bool g_termios_saved = false;
 
+// ---------------------------------------------------------------------------
+// autocopy.cfg support (same format as the Windows version, everything in EN).
+// The program looks for autocopy.cfg first in the directory of the executable
+// (/proc/self/exe), then in the current working directory. If found, the
+// options in it are applied on top of the built-in defaults; command-line
+// options still win over the config file. If not found, built-in defaults
+// are used exactly as before.
+// ---------------------------------------------------------------------------
+
+#define CFG_MAX_LINE 512
+// Hotkey modifier bits
+#define HK_CTRL 1
+#define HK_ALT 2
+#define HK_SHIFT 4
+
+#define CFG_DEFAULT_STOP_MODS HK_CTRL
+#define CFG_DEFAULT_STOP_KEY 'C' // Ctrl+C = SIGINT exit (Linux default)
+#define CFG_DEFAULT_COPY_MODS HK_CTRL
+#define CFG_DEFAULT_COPY_KEY 0 // 0 = ENTER
+#define CFG_DEFAULT_PAUSE_MODS (HK_ALT | HK_SHIFT)
+#define CFG_DEFAULT_PAUSE_KEY 'P'
+
+bool bConfigFileFound = false;
+char szConfigFilePath[MAX_PATH] = {0};
+int wKeyExitMods = CFG_DEFAULT_STOP_MODS;
+char wKeyExitKey = CFG_DEFAULT_STOP_KEY;
+int wKeyCopyMods = CFG_DEFAULT_COPY_MODS;
+char wKeyCopyKey = CFG_DEFAULT_COPY_KEY; // 0 = ENTER
+int wKeyPauseMods = CFG_DEFAULT_PAUSE_MODS;
+char wKeyPauseKey = CFG_DEFAULT_PAUSE_KEY;
+
+typedef struct {
+  int mods;
+  char key; // 'A'..'Z' or 0 for ENTER
+} HotkeyParsed;
+
+static void TrimWhitespace(char *s) {
+  char *e = s + strlen(s);
+  while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' ||
+                   e[-1] == '\n'))
+    *--e = '\0';
+  char *p = s;
+  while (*p == ' ' || *p == '\t')
+    p++;
+  if (p != s)
+    memmove(s, p, strlen(p) + 1);
+}
+
+static void UpperStr(char *s) {
+  for (; *s; s++)
+    *s = (char)toupper((unsigned char)*s);
+}
+
+static bool ParseBoolValue(const char *v) {
+  char buf[16];
+  strncpy(buf, v, sizeof(buf) - 1);
+  buf[sizeof(buf) - 1] = '\0';
+  UpperStr(buf);
+  return (strcmp(buf, "1") == 0 || strcmp(buf, "TRUE") == 0 ||
+          strcmp(buf, "YES") == 0 || strcmp(buf, "ON") == 0);
+}
+
+// Parses strings like "CTRL-Z", "CTRL+RETURN", "ALT-SHIFT-P".
+static bool ParseHotkey(const char *value, HotkeyParsed *out) {
+  char buf[64];
+  strncpy(buf, value, sizeof(buf) - 1);
+  buf[sizeof(buf) - 1] = '\0';
+  UpperStr(buf);
+
+  out->mods = 0;
+  out->key = 0;
+
+  char *tok = strtok(buf, "-+");
+  while (tok) {
+    if (strcmp(tok, "CTRL") == 0 || strcmp(tok, "CONTROL") == 0 ||
+        strcmp(tok, "CONTROL_L") == 0) {
+      out->mods |= HK_CTRL;
+    } else if (strcmp(tok, "ALT") == 0 || strcmp(tok, "ALT_L") == 0) {
+      out->mods |= HK_ALT;
+    } else if (strcmp(tok, "SHIFT") == 0 || strcmp(tok, "SHIFT_L") == 0) {
+      out->mods |= HK_SHIFT;
+    } else if (strcmp(tok, "ENTER") == 0 || strcmp(tok, "RETURN") == 0 ||
+               strcmp(tok, "CR") == 0) {
+      out->key = 0;
+    } else if (strlen(tok) == 1 && tok[0] >= 'A' && tok[0] <= 'Z') {
+      out->key = tok[0];
+    } else {
+      return false; // unknown token
+    }
+    tok = strtok(NULL, "-+");
+  }
+  return out->key != 0 || (out->mods != 0);
+}
+
+static void LoadConfigFile(void) {
+  FILE *f = NULL;
+  char path[MAX_PATH];
+
+  // 1) Same directory as the executable.
+  ssize_t n = readlink("/proc/self/exe", path, MAX_PATH - 1);
+  if (n > 0) {
+    path[n] = '\0';
+    char *slash = strrchr(path, '/');
+    if (slash) {
+      strcpy(slash + 1, "autocopy.cfg");
+      f = fopen(path, "r");
+    }
+  }
+  // 2) Current working directory.
+  if (!f) {
+    snprintf(path, MAX_PATH, "autocopy.cfg");
+    f = fopen(path, "r");
+  }
+  if (!f)
+    return;
+
+  bConfigFileFound = true;
+  strncpy(szConfigFilePath, path, MAX_PATH - 1);
+
+  char line[CFG_MAX_LINE];
+  while (fgets(line, sizeof(line), f)) {
+    TrimWhitespace(line);
+    if (line[0] == '\0' || line[0] == '#' || line[0] == ';')
+      continue;
+    char *eq = strchr(line, '=');
+    if (!eq)
+      continue;
+    *eq = '\0';
+    char key[CFG_MAX_LINE / 2];
+    char val[CFG_MAX_LINE / 2];
+    strncpy(key, line, sizeof(key) - 1);
+    key[sizeof(key) - 1] = '\0';
+    strncpy(val, eq + 1, sizeof(val) - 1);
+    val[sizeof(val) - 1] = '\0';
+    TrimWhitespace(key);
+    TrimWhitespace(val);
+    UpperStr(key);
+
+    if (strcmp(key, "SHOWTEXT") == 0) {
+      bShowText = ParseBoolValue(val);
+    } else if (strcmp(key, "TUI") == 0) {
+      bTUI = ParseBoolValue(val);
+    } else if (strcmp(key, "CLICKS") == 0) {
+      nRequiredClicks = atoi(val);
+      if (nRequiredClicks < 1) nRequiredClicks = 1;
+      if (nRequiredClicks > 3) nRequiredClicks = 3;
+    } else if (strcmp(key, "REQUIRE_ALT") == 0) {
+      bRequireAlt = ParseBoolValue(val);
+      if (bRequireAlt)
+        bRequireCtrl = false;
+    } else if (strcmp(key, "REQUIRE_CTRL") == 0) {
+      bRequireCtrl = ParseBoolValue(val);
+      if (bRequireCtrl)
+        bRequireAlt = false;
+    } else if (strcmp(key, "CTRL1") == 0) {
+      bCtrl1 = ParseBoolValue(val);
+    } else if (strcmp(key, "CTRL2") == 0) {
+      bCtrl2 = ParseBoolValue(val);
+    } else if (strcmp(key, "MINTIME") == 0) {
+      minTime = atoi(val);
+    } else if (strcmp(key, "MAXTIME") == 0) {
+      int v = atoi(val);
+      if (v > 0)
+        maxTime = v;
+      else
+        maxTime = maxDoubleClickTime; // 0 = system double-click default
+    } else if (strcmp(key, "LOG") == 0) {
+      strncpy(szLogFile, val, MAX_PATH - 1);
+    } else if (strcmp(key, "MAXLINE") == 0) {
+      int v = atoi(val);
+      if (v >= 1 && v <= MAX_TUI_LINES)
+        tuiMaxLogLines = v;
+    } else if (strcmp(key, "MAXLINEBUFFER") == 0) {
+      int v = atoi(val);
+      if (v >= 1)
+        tuiLineSizeLimit = v;
+    } else if (strcmp(key, "STOP_HOTKEY") == 0 || strcmp(key, "EXIT_HOTKEY") == 0) {
+      HotkeyParsed hk;
+      if (ParseHotkey(val, &hk)) {
+        wKeyExitKey = hk.key;
+        wKeyExitMods = hk.mods;
+      }
+    } else if (strcmp(key, "COPY_HOTKEY") == 0) {
+      HotkeyParsed hk;
+      if (ParseHotkey(val, &hk)) {
+        wKeyCopyKey = hk.key;
+        wKeyCopyMods = hk.mods;
+      }
+    } else if (strcmp(key, "PAUSE_HOTKEY") == 0) {
+      HotkeyParsed hk;
+      if (ParseHotkey(val, &hk)) {
+        wKeyPauseKey = hk.key;
+        wKeyPauseMods = hk.mods;
+      }
+    }
+  }
+  fclose(f);
+}
+
+// Builds a display string like "CTRL-Z" / "CTRL-ENTER" / "ALT-SHIFT-P".
+static void HotkeyToText(char key, int mods, char *out, size_t outSize) {
+  out[0] = '\0';
+  if (mods & HK_CTRL) strncat(out, "CTRL-", outSize - strlen(out) - 1);
+  if (mods & HK_ALT) strncat(out, "ALT-", outSize - strlen(out) - 1);
+  if (mods & HK_SHIFT) strncat(out, "SHIFT-", outSize - strlen(out) - 1);
+  if (key == 0)
+    strncat(out, "ENTER", outSize - strlen(out) - 1);
+  else {
+    char k[2] = {(char)toupper((unsigned char)key), '\0'};
+    strncat(out, k, outSize - strlen(out) - 1);
+  }
+}
+
 Display *ctrl_display = NULL;
 
 void cleanup_and_exit(int sig) {
@@ -123,8 +337,12 @@ void DrawTUIHeader() {
   printf("\033[1;1H");
   printf("\033[44m\033[97m");
   char line1[512];
-  snprintf(line1, sizeof(line1), " autocopy v%s | Started: %s (CTRL-C to stop, CTRL-ENTER to copy, ALT-SHIFT-P to pause)",
-           APP_VERSION, szStartTime);
+  char szStopText[32], szCopyText[32], szPauseText[32];
+  HotkeyToText(wKeyExitKey, wKeyExitMods, szStopText, sizeof(szStopText));
+  HotkeyToText(wKeyCopyKey, wKeyCopyMods, szCopyText, sizeof(szCopyText));
+  HotkeyToText(wKeyPauseKey, wKeyPauseMods, szPauseText, sizeof(szPauseText));
+  snprintf(line1, sizeof(line1), " autocopy v%s | Started: %s (%s to stop, %s to copy, %s to pause)",
+           APP_VERSION, szStartTime, szStopText, szCopyText, szPauseText);
   printf("%-*s", terminalWidth, line1);
   printf("\033[0m");
 
@@ -174,7 +392,7 @@ void DrawClipboardStatus() {
   }
 
   printf("\033[%d;1H", terminalHeight);
-  printf("\033[32m");
+  printf("\033[44m\033[97m");
   printf("%-*.*s", terminalWidth, terminalWidth, displayLine);
   printf("\033[0m");
   fflush(stdout);
@@ -245,7 +463,7 @@ void *keyboard_input_thread(void *arg) {
   tcgetattr(STDIN_FILENO, &g_original_termios);
   g_termios_saved = true;
   newt = g_original_termios;
-  newt.c_lflag &= ~(ICANON | ECHO);
+  newt.c_lflag &= ~(ICANON | ECHO | ISIG);
   tcsetattr(STDIN_FILENO, TCSANOW, &newt);
 
   // Get keycodes for Ctrl keys
@@ -261,7 +479,20 @@ void *keyboard_input_thread(void *arg) {
   int ch;
   while (1) {
     ch = getchar();
-    // Ignore navigation/copy controls while paused (ALT+SHIFT+P resumes)
+    // Stop hotkey (default Ctrl+C): with ISIG disabled the terminal delivers
+    // control bytes, so detect the configured stop key and Ctrl+C explicitly.
+    // Ctrl+C (0x03) is always treated as stop; for a configured letter hotkey
+    // its control byte (A..Z -> 0x01..0x1A) is matched when CTRL is in mods.
+    {
+      int stopByte = -1;
+      if (wKeyExitKey != 0 && (wKeyExitMods & HK_CTRL)) {
+        stopByte = toupper((unsigned char)wKeyExitKey) - 'A' + 1;
+      }
+      if (ch == 3 || (stopByte > 0 && ch == stopByte)) {
+        cleanup_and_exit(0);
+      }
+    }
+    // Ignore navigation/copy controls while paused (pause hotkey resumes)
     if (!bPaused) {
       if (ch == 27) {
         int ch2 = getchar();
@@ -288,8 +519,10 @@ void *keyboard_input_thread(void *arg) {
             RedrawTUILogs();
           }
         }
-      } else if (ch == 10 || ch == 13) {
-        // Check if Ctrl is pressed using XQueryKeymap
+      } else if ((wKeyCopyKey == 0 && (ch == 10 || ch == 13)) ||
+                 (wKeyCopyKey != 0 && ch == (tolower(wKeyCopyKey) - 'a' + 1))) {
+        // Configured copy hotkey (default CTRL+ENTER). Ctrl state is checked
+        // using XQueryKeymap so the terminal input bytes stay simple.
         bool ctrl_pressed = false;
         if (ctrl_display && (ctrl_l_code || ctrl_r_code)) {
           char keys_return[32];
@@ -302,7 +535,11 @@ void *keyboard_input_thread(void *arg) {
           }
         }
         
-        if (ctrl_pressed && tuiSelectedLine >= 0 && tuiSelectedLine < tuiLogCount && tuiLogBuffer[tuiSelectedLine]) {
+        bool mods_ok = true;
+        if ((wKeyCopyMods & HK_CTRL) && !ctrl_pressed) mods_ok = false;
+
+        if (mods_ok && tuiSelectedLine >= 0 && tuiSelectedLine < tuiLogCount &&
+            tuiLogBuffer[tuiSelectedLine]) {
           CopyToClipboard(tuiLogBuffer[tuiSelectedLine]);
           DrawTUIHeader();
           RedrawTUILogs();
@@ -414,6 +651,23 @@ char *GetClipboardText() {
   return result;
 }
 
+// Update the bottom-of-TUI clipboard status line from arbitrary content.
+// Only the first line of the text is kept; screen-width truncation with
+// "..." is applied later by DrawClipboardStatus().
+void SetClipboardStatusText(const char *text) {
+  char single[1024];
+  int n = 0;
+  if (text) {
+    for (const char *p = text; *p && n < (int)sizeof(single) - 1; p++) {
+      if (*p == '\r' || *p == '\n')
+        break;
+      single[n++] = *p;
+    }
+  }
+  single[n] = '\0';
+  snprintf(szClipboardStatus, sizeof(szClipboardStatus), "In clipboard: %s", single);
+}
+
 void CopyToClipboard(const char *text) {
   if (!text)
     return;
@@ -423,7 +677,7 @@ void CopyToClipboard(const char *text) {
   copyClipboardText = strdup(text);
   pthread_mutex_unlock(&clipboardMutex);
 
-  snprintf(szClipboardStatus, sizeof(szClipboardStatus), "In clipboard: %s", text);
+  SetClipboardStatusText(text);
 
   if (!clipboardDisplay)
     return;
@@ -505,7 +759,7 @@ void PrintClipboardText() {
   if (text) {
     WriteToLog(text);
 
-    snprintf(szClipboardStatus, sizeof(szClipboardStatus), "In clipboard: %s", text);
+    SetClipboardStatusText(text);
 
     if (bTUI) {
       nTotalTexts++;
@@ -674,7 +928,7 @@ void event_callback(XPointer ptr, XRecordInterceptData *data) {
     static int alt_r_code = 0;
     static int shift_l_code = 0;
     static int shift_r_code = 0;
-    static int p_code = 0;
+    static int pause_code = 0;
     static bool initialized = false;
     
     if (!initialized && ctrl_display) {
@@ -684,7 +938,10 @@ void event_callback(XPointer ptr, XRecordInterceptData *data) {
       alt_r_code = XKeysymToKeycode(ctrl_display, XK_Alt_R);
       shift_l_code = XKeysymToKeycode(ctrl_display, XK_Shift_L);
       shift_r_code = XKeysymToKeycode(ctrl_display, XK_Shift_R);
-      p_code = XKeysymToKeycode(ctrl_display, XK_p);
+      pause_code = (wKeyPauseKey == 0)
+                       ? XKeysymToKeycode(ctrl_display, XK_Return)
+                       : XKeysymToKeycode(ctrl_display,
+                                          XK_a + (tolower(wKeyPauseKey) - 'a'));
       initialized = true;
     }
     
@@ -702,26 +959,35 @@ void event_callback(XPointer ptr, XRecordInterceptData *data) {
         (shift_r_code && keycode == shift_r_code))
       bShiftKeyPressed = (type == KeyPress);
 
-    // Handle ALT+SHIFT+P to toggle pause (only while the terminal running
-    // this program has focus). Alt/Shift state is tracked from the record
-    // stream itself (not queried live), so the toggle works even while the
-    // record loop is busy copying.
-    if (p_code && keycode == p_code) {
+    // Handle the configured pause hotkey (default ALT+SHIFT+P) to toggle
+    // pause (only while the terminal running this program has focus).
+    // Modifier state is tracked from the record stream itself (not queried
+    // live), so the toggle works even while the record loop is busy copying.
+    if (pause_code && keycode == pause_code) {
+      bool mods_ok = true;
+      if ((wKeyPauseMods & HK_CTRL) && !bCtrlKeyPressed)
+        mods_ok = false;
+      if ((wKeyPauseMods & HK_ALT) && !bAltKeyPressed)
+        mods_ok = false;
+      if ((wKeyPauseMods & HK_SHIFT) && !bShiftKeyPressed)
+        mods_ok = false;
       if (type == KeyRelease) {
         bPKeyDown = false;
       } else if (type == KeyPress) {
-        if (!bPKeyDown && bAltKeyPressed && bShiftKeyPressed &&
-            IsOurTerminalFocused()) {
+        if (!bPKeyDown && mods_ok && IsOurTerminalFocused()) {
           bPKeyDown = true;
           bPaused = !bPaused;
           if (bTUI) {
             DrawTUIHeader();
             RedrawTUILogs();
           } else if (!bBatch) {
+            char szPauseKey[32];
+            HotkeyToText(wKeyPauseKey, wKeyPauseMods, szPauseKey,
+                         sizeof(szPauseKey));
             if (bPaused)
-              printf("\n*** PAUSED: Press ALT+SHIFT+P to resume ***\n");
+              printf("\n*** PAUSED: Press %s to resume ***\n", szPauseKey);
             else
-              printf("\n*** RESUMED: Press ALT+SHIFT+P to pause again ***\n");
+              printf("\n*** RESUMED: Press %s to pause again ***\n", szPauseKey);
             fflush(stdout);
           }
         }
@@ -823,10 +1089,14 @@ void ShowShortHelp(const char *name) {
   printf("autocopy v%s (Linux/X11)\n", APP_VERSION);
   printf("Author: %s\n", APP_AUTHOR);
   printf("Date: %s\n", APP_DATE);
-  printf("Exit: Press Ctrl+C in terminal to exit\n");
-  printf("Pause: Press ALT+SHIFT+P to pause/resume copying (when this terminal window is focused)\n\n");
+  char szExitKey[32], szPauseKey[32];
+  HotkeyToText(wKeyExitKey, wKeyExitMods, szExitKey, sizeof(szExitKey));
+  HotkeyToText(wKeyPauseKey, wKeyPauseMods, szPauseKey, sizeof(szPauseKey));
+  printf("Exit: Press %s in terminal to exit\n", szExitKey);
+  printf("Pause: Press %s to pause/resume copying (when this terminal window is focused)\n\n", szPauseKey);
   printf("Usage: %s [options]\n", name);
   printf("Options: -h --help --version --showtext --1click --2click --3click --alt --ctrl --ctrl1 --ctrl2 --tui --log <file> --logbuffer N --linesize M --mintime <ms> --maxtime <ms> -b --batch\n");
+  printf("Config file autocopy.cfg (program folder or current directory) sets all options and hotkeys.\n");
 }
 
 
@@ -834,8 +1104,12 @@ void ShowLongHelp(const char *name) {
   printf("autocopy v%s (Linux/X11)\n", APP_VERSION);
   printf("Author: %s\n", APP_AUTHOR);
   printf("Date: %s\n", APP_DATE);
-  printf("Exit: Press Ctrl+C in terminal to exit\n");
-  printf("Pause: Press ALT+SHIFT+P to pause/resume copying (when this terminal window is focused)\n\n");
+  char szExitKey[32], szCopyKey[32], szPauseKey[32];
+  HotkeyToText(wKeyExitKey, wKeyExitMods, szExitKey, sizeof(szExitKey));
+  HotkeyToText(wKeyCopyKey, wKeyCopyMods, szCopyKey, sizeof(szCopyKey));
+  HotkeyToText(wKeyPauseKey, wKeyPauseMods, szPauseKey, sizeof(szPauseKey));
+  printf("Exit: Press %s in terminal to exit\n", szExitKey);
+  printf("Pause: Press %s to pause/resume copying (when this terminal window is focused)\n\n", szPauseKey);
   printf("Usage: %s [options]\n", name);
 
   printf("\nGeneral Options:\n");
@@ -859,7 +1133,7 @@ void ShowLongHelp(const char *name) {
   printf("\nTUI (Terminal User Interface) Options:\n");
   printf("  --tui             Enable Terminal User Interface mode.\n");
   printf("                    - In TUI mode, use arrow keys to navigate logs.\n");
-  printf("                    - Press Ctrl+Enter to copy the selected log line to the system clipboard.\n");
+  printf("                    - Press %s to copy the selected log line to the system clipboard.\n", szCopyKey);
   printf("                    - 'u'/'U': Scroll up.\n");
   printf("                    - 'd'/'D': Scroll down.\n");
   printf("  --logbuffer N     Maximum number of log lines to keep in memory in TUI mode (default: 200).\n");
@@ -873,14 +1147,28 @@ void ShowLongHelp(const char *name) {
   printf("  --maxtime <ms>    Maximum time in milliseconds between clicks to be considered part of a multi-click sequence (default: 500ms).\n");
 
   printf("\nHotkeys:\n");
-  printf("  ALT+SHIFT+P       Toggle pause/resume copying (works only while the\n");
+  printf("  %-16s Toggle pause/resume copying (works only while the\n", szPauseKey);
   printf("                    terminal window running autocopy is focused).\n");
   printf("                    While paused the program ignores mouse clicks and shows a\n");
   printf("                    'PAUSED' indicator (white text on red background) in the TUI header.\n");
-  printf("  Ctrl+C            Exit the program.\n");
+  printf("  %-16s Exit the program.\n", szExitKey);
+
+  printf("\nConfiguration:\n");
+  printf("  A config file autocopy.cfg (program folder or current directory)\n");
+  printf("  can set all options and hotkey combinations:\n");
+  printf("    STOP_HOTKEY    e.g. CTRL-Z\n");
+  printf("    COPY_HOTKEY    e.g. CTRL-ENTER\n");
+  printf("    PAUSE_HOTKEY   e.g. ALT-SHIFT-P\n");
+  printf("    SHOWTEXT, TUI, CLICKS, REQUIRE_ALT, REQUIRE_CTRL, CTRL1, CTRL2,\n");
+  printf("    MINTIME, MAXTIME, LOG, MAXLINE, MAXLINEBUFFER\n");
+  printf("  If the file is missing, built-in defaults are used.\n");
+  printf("  Command line options override values loaded from the config file.\n");
 }
 
 int main(int argc, char *argv[]) {
+  // Load options from autocopy.cfg if present (CLI args override afterwards)
+  LoadConfigFile();
+
   if (!XInitThreads()) {
     fprintf(stderr, "Warning: XInitThreads failed.\n");
   }
@@ -965,11 +1253,17 @@ int main(int argc, char *argv[]) {
     DrawTUIHeader();
     DrawClipboardStatus();
   } else if (!bBatch) {
-    printf("autocopy linux started (X11). Press Ctrl+C in terminal to exit.\n");
+    printf("autocopy linux started (X11).\n");
+    if (bConfigFileFound)
+      printf("Config file loaded: %s\n", szConfigFilePath);
     printf("Settings: %d click(s)%s%s\n", nRequiredClicks,
            bRequireAlt ? " + Alt" : "", bRequireCtrl ? " + Ctrl" : "");
     printf("Timing: Min %d ms, Max %d ms\n", minTime, maxTime);
-    printf("Press ALT+SHIFT+P to pause/resume copying (when this terminal window is focused).\n");
+    char szStopKey[32], szPauseKey[32];
+    HotkeyToText(wKeyExitKey, wKeyExitMods, szStopKey, sizeof(szStopKey));
+    HotkeyToText(wKeyPauseKey, wKeyPauseMods, szPauseKey, sizeof(szPauseKey));
+    printf("Press %s to stop, %s to pause/resume copying "
+           "(when this terminal window is focused).\n", szStopKey, szPauseKey);
     fflush(stdout);
   }
 
