@@ -11,6 +11,8 @@ autocopy_linux
 *.log.*
 *~
 
+acopy.html
+
 # OS and IDE files
 .DS_Store
 Thumbs.db

@@ -222,4 +222,4 @@ gcc autocopy_linux.c -o autocopy_linux -lX11 -lXtst -lXfixes -lpthread -Wall -We
 - **Author**: Igor Brzezek
 - **Version**: 0.0.9
 - **Date**: 2026-12-31
-- **Source Code**: [GitHub - IgorBrzezek/Auto-Copy](https://github.com/IgorBrzezek/Auto-Copy)
+- **Source Code**: [GitHub - IgorBrzezek/autocopy](https://github.com/IgorBrzezek/autocopy)
