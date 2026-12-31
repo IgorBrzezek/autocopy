@@ -1,0 +1,19 @@
+# Compiled Linux binary and object files
+autocopy_linux
+*.o
+*.obj
+
+# Temporary, backup, and log files
+*.tmp
+*.temp
+*.bak
+*.log
+*.log.*
+*~
+
+# OS and IDE files
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/

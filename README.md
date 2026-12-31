@@ -1,67 +1,83 @@
-# autocopy v0.0.8
-
+# autocopy v0.0.9
 
 ## Purpose
-**autocopy** is a lightweight Windows utility designed to streamline your workflow by automatically copying selected text to the clipboard. It eliminates the need for manual `Ctrl+C` by detecting when you finish highlighting text with your mouse and simulating the copy command automatically.
+
+**autocopy** is a lightweight C utility for Windows and Linux (X11) that streamlines text copying by automatically triggering `Ctrl+C` when you finish selecting text with the mouse. It eliminates repetitive manual `Ctrl+C` keypresses and includes an interactive Terminal User Interface (TUI) with clipboard history, statistics, filtering, and file logging.
 
 ---
 
-## 🚀 Features
+## Screenshots
 
-- **Automatic Clipboard Update**: Simulates `Ctrl+C` immediately after text selection
-- **Flexible Click Detection**: Configure to trigger on single, double, or triple clicks
-- **Modifier Key Support**: Optionally restrict copying to only when `Alt` or `Ctrl` is held down
-- **Ctrl Shortcuts**: Independent `Ctrl+Click` and `Ctrl+DoubleClick` triggers
-- **Terminal User Interface (TUI)**: Visual mode with live statistics and scrollable log
-- **Live Clipboard Status**: Bottom TUI line shows current clipboard content (`In clipboard: ...`) and updates automatically on every copy
-- **File Logging**: Log all copied text with timestamps to a file
-- **Timing Control**: Set minimum and maximum delays between clicks
-- **Buffer Management**: Configurable buffer size for TUI mode
+### Interactive TUI Mode (Active)
+![autocopy TUI active](screenshots/autocopy_tui_active.png)
+
+### Interactive TUI Mode (Paused with `ALT+SHIFT+P`)
+![autocopy TUI paused](screenshots/autocopy_tui_paused.png)
+
+### Standard Console Mode (`--showtext --2click --dedup --trim`)
+![autocopy console mode](screenshots/autocopy_cli_console.png)
+
+---
+
+## Features
+
+- **Automatic Clipboard Capture**: Simulates `Ctrl+C` after configured mouse click patterns and reads the updated clipboard only when the selection actually changed.
+- **Unicode / UTF-8 Support**: Full `CF_UNICODETEXT` support on Windows and `UTF8_STRING` / `INCR` / `STRING` support on Linux (X11).
+- **Flexible Click Triggers**: Trigger on single (`--1click`), double (`--2click`), or triple (`--3click`) clicks with customizable timing bounds (`--mintime`, `--maxtime`, `--delay`, `--readdelay`).
+- **Modifier Key Support**: Require `Alt` (`--alt`) or `Ctrl` (`--ctrl`), plus independent `Ctrl+Click` (`--ctrl1`) and `Ctrl+DoubleClick` (`--ctrl2`) shortcuts.
+- **Filtering and Cleanup**:
+  - `--dedup`: Ignore consecutive identical copies.
+  - `--trim`: Strip leading and trailing whitespace before storing/logging.
+  - `--minlen <N>`: Ignore entries shorter than `N` bytes.
+- **Interactive TUI Mode (`--tui`)**:
+  - Flicker-free display with live copy counter, character count, average length, and buffer usage.
+  - O(1) ring buffer with configurable capacity (`--maxline`) and per-entry size (`--maxlinebuffer`).
+  - Live `In clipboard: ...` status bar at the bottom of the screen.
+  - Navigate history with `Up`/`Down`, `u`/`d`/`PgUp`/`PgDn`, `Home`/`End`; copy one entry (`Ctrl+Enter`) or all entries (`Ctrl+Shift+Enter`); clear buffer (`Delete`); or leave TUI mode (`q`).
+- **Configuration File (`autocopy.cfg`)**: Configure all options and custom hotkeys (`STOP_HOTKEY`, `COPY_HOTKEY`, `PAUSE_HOTKEY`) without passing long command lines.
+- **File Logging (`--log`)**: Append timestamped copies to a log file.
 - **Safety Features**:
-  - Does not trigger inside its own console window
-  - Single Instance Enforcement: Prevents running multiple copies
-  - Signal Handling: Prevents accidental closure
-  - Process ID Validation: Checks active window ownership
-  - **Pause/Resume**: Press `ALT+SHIFT+P` globally to pause and resume copying
+  - Self-window protection: never sends `Ctrl+C` when clicking inside its own terminal/console window.
+  - Single-instance enforcement on Windows (override with `--force`).
+  - Global/focused pause toggle (`ALT+SHIFT+P`) with a visual `PAUSED` badge in TUI mode.
 
 ---
 
-## 📋 Requirements
+## Requirements
 
-- **Operating System**: Windows (XP SP3 and later with Win32 API support)
-- **Architecture**: x86 or x64
-- **Compilation**: MinGW-w64 (GCC for Windows)
-- **No Runtime Dependencies**: Binary includes all required libraries when compiled with `-static`
+### Windows
+- **OS**: Windows XP SP3 or later (Win32 API)
+- **Compiler**: MinGW-w64 (GCC for Windows)
+- **Libraries**: `user32`, `gdi32`, `kernel32` (no external DLLs when linked with `-static`)
+
+### Linux (X11)
+- **OS**: Linux with an X11 display server (`RECORD` and `XFIXES` extensions enabled)
+- **Libraries**: `libX11`, `libXtst`, `libXfixes`, `pthread`
+- See [README_Linux.md](README_Linux.md) for Linux-specific details and package installation.
 
 ---
 
-## 🛠 Usage
+## Usage
 
-Run the executable from your terminal:
-
-```powershell
-autocopy.exe [options]
+```text
+autocopy.exe [options]        # Windows
+./autocopy_linux [options]    # Linux (X11)
 ```
 
 ### Quick Start
 
 ```powershell
-# Basic usage with text display
-autocopy.exe --showtext
+# Double-click copy with interactive TUI, deduplication, and whitespace trimming
+autocopy.exe --tui --2click --dedup --trim
 
-# Double-click with Alt modifier
-autocopy.exe --2click --alt
+# Console output mode on double-click while holding Left Alt
+autocopy.exe --2click --alt --showtext
 
-# TUI mode with logging
-autocopy.exe --tui --log clipboard.txt
+# TUI mode with file logging and custom config file
+autocopy.exe --tui --log clipboard.txt --config my.cfg
 
-# Show help
-autocopy.exe -h
-
-# Most useful
-The most useful option is:
- autocopy.exe --2click --tui --showtext
-because it "catches" double and triple clicks.
+# Ignore autocopy.cfg and use built-in defaults
+autocopy.exe --no-config --2click --tui
 ```
 
 ### Complete Option Reference
@@ -69,286 +85,141 @@ because it "catches" double and triple clicks.
 #### Display Modes
 | Option | Description |
 | :--- | :--- |
-| `--tui` | Enable Terminal User Interface with live statistics and scrollable log |
-| `--showtext` | Display copied text in console output (disabled by default) |
+| `--tui` | Enable interactive Terminal User Interface |
+| `--no-tui` | Disable TUI mode (overrides `autocopy.cfg`) |
+| `--showtext` | Print copied text to console output |
+| `-b`, `--batch` | Silent mode (suppress console output) |
 
 #### Click Triggering
 | Option | Description |
 | :--- | :--- |
 | `--1click` | Trigger on single click (default) |
-| `--2click` | Trigger on double-click |
-| `--3click` | Trigger on triple-click |
+| `--2click` | Trigger on double click |
+| `--3click` | Trigger on triple click |
 
 #### Modifier Keys
 | Option | Description |
 | :--- | :--- |
-| `--alt` | Require **Left Alt** key to be held down |
-| `--ctrl` | Require **Left Control** key to be held down |
-| `--ctrl1` | Always allow single-click + Ctrl combination |
-| `--ctrl2` | Always allow double-click + Ctrl combination |
+| `--alt` | Require Alt key to be held down |
+| `--no-alt` | Do not require Alt (overrides `autocopy.cfg`) |
+| `--ctrl` | Require Control key to be held down |
+| `--no-ctrl` | Do not require Control (overrides `autocopy.cfg`) |
+| `--ctrl1` | Always allow single-click + Ctrl |
+| `--ctrl2` | Always allow double-click + Ctrl |
 
-#### Timing Configuration
+#### Timing and Filtering
 | Option | Description |
 | :--- | :--- |
-| `--mintime <ms>` | Minimum delay between clicks (default: 0ms) |
-| `--maxtime <ms>` | Maximum delay between clicks (default: system double-click time ~500ms) |
+| `--mintime <ms>` | Minimum delay between clicks in a sequence (default: `0`) |
+| `--maxtime <ms>` | Maximum delay between clicks (`0` = system default) |
+| `--delay <ms>` | Delay after click before sending `Ctrl+C` (default: `200`, range `0..5000`) |
+| `--readdelay <ms>` | Max wait for clipboard update after `Ctrl+C` (default: `150`, range `10..5000`) |
+| `--dedup` | Skip consecutive identical copies |
+| `--no-dedup` | Allow consecutive identical copies (overrides `autocopy.cfg`) |
+| `--trim` | Trim leading and trailing whitespace from copied text |
+| `--no-trim` | Disable whitespace trimming (overrides `autocopy.cfg`) |
+| `--minlen <N>` | Ignore copied text shorter than `N` bytes (default: `1`) |
 
-#### Buffer Management
+#### Buffer, Configuration, and Logging
 | Option | Description |
 | :--- | :--- |
-| `--maxline <N>` | Maximum lines in TUI buffer (default: 100, range: 10-100000) |
-| `--maxlinebuffer <M>` | Maximum bytes per line (default: 65536, range: 256-1048576) |
-
-#### File and Logging
-| Option | Description |
-| :--- | :--- |
-| `--log <file>` | Log all copied text to specified file with timestamps |
+| `--maxline <N>`, `--logbuffer <N>` | Max lines kept in TUI ring buffer (`10..100000`, default: `100` Win / `200` Linux) |
+| `--maxlinebuffer <M>`, `--linesize <M>` | Max bytes per logged entry (`256..1048576`, default: `65536`) |
+| `--log <file>` | Append timestamped copied text to `<file>` |
+| `--config <file>` | Load settings from a specific configuration file |
+| `--no-config` | Ignore `autocopy.cfg` and use built-in defaults |
+| `--force` | Windows only: bypass single-instance mutex check |
 
 #### Help and Information
 | Option | Description |
 | :--- | :--- |
-| `-h` | Show short help (program info and options in one line) |
-| `--help` | Show detailed help documentation |
+| `-h` | Show short one-line usage summary |
+| `--help` | Show detailed option reference |
 | `--version` | Show version information |
-| `--force` | Ignore instance check (allow multiple instances) |
 
-### TUI Mode Controls
-
-When using `--tui` option, the following keyboard controls are available:
+### TUI Keyboard Controls
 
 | Key | Action |
 | :--- | :--- |
-| **ALT+SHIFT+P** | Pause/Resume copying (works globally, shows PAUSED indicator) |
-| **Arrow Up** | Move selection up in log |
-| **Arrow Down** | Move selection down in log |
-| **Ctrl+Enter** | Copy selected item to clipboard |
-| **Ctrl+Z** | Exit program |
+| **Up / Down** | Move selection to previous / next log entry |
+| **u / d / PgUp / PgDn** | Scroll up / down one page |
+| **Home / End** | Jump to oldest / newest log entry |
+| **Ctrl+Enter** | Copy selected log entry to system clipboard (configurable via `COPY_HOTKEY`) |
+| **Ctrl+Shift+Enter** | Copy all TUI log entries (newline-separated) to system clipboard |
+| **Delete** | Clear TUI log buffer and reset session statistics |
+| **q** | Exit TUI mode and continue running in console mode |
+| **ALT+SHIFT+P** | Toggle pause/resume (configurable via `PAUSE_HOTKEY`) |
+| **Ctrl+Z / Ctrl+C** | Exit program (Windows default `Ctrl+Z`, Linux default `Ctrl+C`, configurable via `STOP_HOTKEY`) |
 
 ---
 
-## 📖 Usage Examples
+## Configuration File (`autocopy.cfg`)
 
-### Example 1: Basic Text Display
-```powershell
-autocopy.exe --showtext
-```
-Triggers on single click and displays all copied text in the console window.
+At startup, `autocopy` searches for `autocopy.cfg` in:
+1. Custom path passed via `--config <file>`
+2. Directory containing the executable
+3. Current working directory
+4. `$HOME/.config/autocopy/autocopy.cfg` (Linux)
 
-### Example 2: Double-Click with Alt Modifier
-```powershell
-autocopy.exe --2click --alt
-```
-Only triggers when you double-click while holding the **Left Alt** key.
-
-### Example 3: TUI Mode with File Logging
-```powershell
-autocopy.exe --tui --log clipboard_log.txt
-```
-Displays live statistics and logs all copied text to `clipboard_log.txt` with timestamps.
-
-### Example 4: Triple-Click with Timing
-```powershell
-autocopy.exe --3click --mintime 200 --maxtime 800 --showtext
-```
-Requires triple-click with 200-800ms timing between clicks; displays copied text.
-
-### Example 5: Ctrl-Based Shortcuts with Custom Buffer
-```powershell
-autocopy.exe --ctrl1 --ctrl2 --maxline 200 --maxlinebuffer 131072 --tui
-```
-Allows both `Ctrl+SingleClick` and `Ctrl+DoubleClick` triggers with larger buffer and TUI.
-
-### Example 6: Comprehensive Configuration
-```powershell
-autocopy.exe --tui --showtext --2click --ctrl --mintime 100 --maxtime 600 --maxline 500 --log output.txt
-```
-Multiple options combined: TUI, text display, double-click trigger with Ctrl, timing constraints, larger buffer, and logging.
+Command-line options always override settings loaded from `autocopy.cfg`. See [autocopy.cfg](autocopy.cfg) for a fully documented template covering all options and hotkey syntax (`CTRL`, `ALT`, `SHIFT`, `A-Z`, `ENTER`/`RETURN`).
 
 ---
 
-## 🏗 Compilation
+## Compilation
 
-### Prerequisites
-
-1. **MinGW-w64**: GCC compiler for Windows
-   - Download from [WinLibs](https://winlibs.com/) (Recommended)
-   - Or install via [MSYS2](https://www.msys2.org/)
-2. **Make** (Optional): For automated builds
-
-### Required Libraries
-
-The program links against these standard Windows API libraries:
-
-- `kernel32` - Core Windows API functions
-- `user32` - Window and input management
-- `gdi32` - Graphics rendering
-
-### Why Static Linking?
-
-By default, GCC creates executables that depend on runtime DLLs like `libgcc_s_dw2-1.dll`. Using `-static` bundles these into the executable, creating a truly standalone binary that works on any Windows PC.
-
-### Compilation Methods
-
-#### Method 1: Using Makefile (Simplest)
+### Using Makefile
 
 ```bash
+# Native build (Linux on Linux, Windows on Windows)
 make
+
+# Explicit targets on Linux (requires mingw-w64 for Windows target)
+make linux
+make windows
 ```
 
-The included `Makefile` is configured with optimal flags and static linking.
-
-#### Method 2: Manual Compilation with Static Linking (Recommended)
+### Manual Windows Build (MinGW-w64)
 
 ```bash
-gcc autocopy.c -o autocopy.exe -lkernel32 -luser32 -lgdi32 -Wall -O2 -static
+gcc autocopy.c -o autocopy.exe -luser32 -lgdi32 -Wall -Wextra -O2 -static
 ```
 
-**Command breakdown:**
-- `gcc autocopy.c` - Compile source file
-- `-o autocopy.exe` - Output executable name
-- `-lkernel32 -luser32 -lgdi32` - Link Windows API libraries
-- `-Wall` - Enable all compiler warnings
-- `-O2` - Optimization level 2 (balance speed and size)
-- `-static` - **Critical**: statically link all libraries for portability
+Using `-static` bundles MinGW runtime dependencies into a standalone executable (~280 KB).
 
-**Result**: A fully standalone `autocopy.exe` (~100-200 KB) that runs on any Windows system.
-
-#### Method 3: Dynamic Linking (Development Only)
+### Manual Linux Build
 
 ```bash
-gcc autocopy.c -o autocopy.exe -lkernel32 -luser32 -lgdi32 -Wall -O2
+gcc autocopy_linux.c -o autocopy_linux -lX11 -lXtst -lXfixes -lpthread -Wall -Wextra -O2
 ```
 
-Creates smaller executable but requires MinGW runtime DLLs on target systems. **Not recommended for distribution.**
+---
 
-### Verifying Portability
+## How It Works
 
-1. Compile with `-static` flag
-2. Check file size: Should be ~100-200 KB (not a few KB)
-3. Test on a clean Windows system without any development tools
-4. Program should run without "DLL not found" errors
+### Windows (`autocopy.c`)
+- Installs low-level hooks (`WH_MOUSE_LL` and `WH_KEYBOARD_LL`) that post events to the main message loop so hook callbacks never block or time out.
+- Checks `GetForegroundWindow()` process ID before simulating `Ctrl+C` (`SendInput`) so clicks in its own console window are ignored.
+- Compares `GetClipboardSequenceNumber()` before and after `Ctrl+C` to detect actual clipboard updates without destroying the previous clipboard on empty clicks.
+- Reads and writes Unicode text via `CF_UNICODETEXT` (with `CF_TEXT` fallback).
 
-### Installation
-
-1. Place the compiled `autocopy.exe` in a folder of your choice
-2. (Optional) Add the folder to your system **PATH** for command-line access
-3. Run with desired options
+### Linux/X11 (`autocopy_linux.c`)
+- Uses the X11 `RECORD` extension in a dedicated thread to monitor mouse button releases and modifier keys without grabbing input.
+- Runs a dedicated copy worker thread that validates focus (`_NET_WM_PID` ancestry check against the terminal owning `autocopy`), simulates `Ctrl+C` via `XTestFakeKeyEvent`, and uses `XFixesSelectSelectionInput` (`XFixesSetSelectionOwnerNotifyMask`) with `poll()` to read the `CLIPBOARD` (`UTF8_STRING` / `INCR` / `STRING`) as soon as ownership updates.
 
 ---
 
-## 🔍 How It Works
+## Troubleshooting
 
-### Mouse Hooking
-
-The program installs a **low-level mouse hook** (`WH_MOUSE_LL`) to monitor `WM_LBUTTONUP` events globally:
-
-1. **Detection**: Monitors mouse button release events across all windows
-2. **Validation**: Checks if active window is NOT the autocopy console itself
-3. **Execution**: Waits 200ms (to allow system processing), then simulates `Ctrl+C`
-4. **Clipboard Read**: Updates internal buffer if logging or TUI is enabled
-
-### Keyboard Hooking
-
-A second hook (`WH_KEYBOARD_LL`) manages keyboard input:
-
-- **Ctrl+Z**: Graceful exit when console is active
-- **ALT+SHIFT+P**: Toggle pause/resume (works globally, even outside the console window)
-- **Arrow Keys** (TUI mode): Navigate through log entries
-- **Ctrl+Enter** (TUI mode): Copy selected item to clipboard
-
-### Instance Control
-
-- Uses named **Mutex**: `AutoCopy2_Instance_Mutex_Igor`
-- Ensures only one instance runs at a time
-- Use `--force` to bypass and allow multiple instances
-
-### Process ID Validation
-
-Before sending `Ctrl+C`, the program:
-1. Gets the active window's process ID
-2. Compares it with its own process ID
-3. **Only sends the command** if they don't match (safety feature)
-
-### TUI Statistics
-
-Real-time display shows:
-- **Copy Count**: Total number of successful copies
-- **Total Characters**: Sum of all copied text lengths
-- **Average Length**: Average characters per copy
-- **Clipboard Status**: Bottom line shows the current clipboard content as `In clipboard: <text>`; if the text does not fit the window width, it is truncated and ends with `...`
+- **"Another instance of autocopy is already running!" (Windows)**: Close the running instance or pass `--force`.
+- **Clicks in the current directory behave unexpectedly**: Check `autocopy.cfg` in the working directory (for example `REQUIRE_CTRL = TRUE` or `TUI = TRUE`), or pass `--no-config` to ignore it.
+- **No text copied in some applications**: Increase `--delay` (e.g. `--delay 300`) or `--readdelay` (e.g. `--readdelay 250`).
+- **TUI looks cramped**: Resize the terminal window to at least 60 columns x 10 rows; both Windows and Linux TUI modes redraw automatically on resize.
 
 ---
 
-## 🔐 Safety Features
-
-- ✅ **Self-Detection**: Does not trigger when clicking in its own window
-- ✅ **Single Instance**: Only one copy can run simultaneously (configurable)
-- ✅ **Signal Handling**: Prevents accidental closure on `Ctrl+C`
-- ✅ **Process Validation**: Checks window ownership before sending commands
-- ✅ **Graceful Exit**: `Ctrl+Z` or window close
-- ✅ **Pause/Resume**: `ALT+SHIFT+P` toggles copying on/off globally with visual indicator
-- ⚠️ **Terminal Behavior**: In CMD/PowerShell, `Ctrl+C` creates a new line (normal Windows behavior)
-
----
-
-## 🐛 Troubleshooting
-
-### "Another instance of Auto-Copy is already running!"
-
-**Cause**: Another autocopy window is open  
-**Solution**: Close the existing window or use `--force` flag
-
-### "libgcc_s_dw2-1.dll was not found"
-
-**Cause**: Compiled without `-static` flag  
-**Solution**: Recompile with:
-```bash
-gcc autocopy.c -o autocopy.exe -lkernel32 -luser32 -lgdi32 -static
-```
-
-### Program doesn't copy on some applications
-
-**Causes**: Timing issues or click detection problems  
-**Solutions**:
-- Try increasing `--mintime` or `--maxtime`
-- Use `--showtext` to verify triggering is working
-- Check if application requires specific modifiers
-
-### TUI display corruption
-
-**Cause**: Terminal too small  
-**Solution**: Resize terminal to at least 40 columns × 10 rows
-
-### Selection not detected reliably
-
-**Cause**: Timing configuration doesn't match application behavior  
-**Solution**: Adjust `--mintime` and `--maxtime` values based on your click speed
-
----
-
-## 📝 Behavior Notes
-
-- **Timing**: Program waits 200ms after detecting mouse button release before sending `Ctrl+C`
-- **Console Output**: When using text display or logging, timestamps are automatically added
-- **Buffer Overflow**: In TUI mode, oldest entries are removed when buffer reaches maximum
-- **Logging**: File is opened and closed for each entry (safe but slower)
-
----
-
-## 📄 License & Information
+## License and Metadata
 
 - **Author**: Igor Brzezek
-- **Version**: 0.0.8
-- **Date**: 14.09.2026
-- **Target OS**: Windows (XP SP3+)
+- **Version**: 0.0.9
+- **Date**: 2026-12-31
 - **Source Code**: [GitHub - IgorBrzezek/Auto-Copy](https://github.com/IgorBrzezek/Auto-Copy)
-- **Exit**: Press **Ctrl+Z** (when window is active) or close the console window
-- **Pause**: Press **ALT+SHIFT+P** (works globally) to pause/resume copying
-
----
-
-## 🤝 Support
-
-For issues, questions, or feature requests, please visit the [GitHub repository](https://github.com/IgorBrzezek/Auto-Copy).
-
-"# skrypty" 

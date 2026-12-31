@@ -1,43 +1,32 @@
 === AUTOCOPY TUI MODE FEATURES ===
 
-Version: 0.0.5
-Date: 30.01.2026
+Version: 0.0.9
+Date: 2026-12-31
 
-NEW FEATURES IN TUI MODE:
-========================
+TUI MODE FEATURES:
+==================
 
-1. WHITE HIGHLIGHT BAR
-   - Current selected item in the log is highlighted with a white background
-   - Makes it easy to see which item you are selecting
-   - Position starts at the most recent (last) item added
+1. HIGHLIGHT SELECTION BAR & LIVE STATUS
+   - Currently selected item in the log is highlighted across the row
+   - Top header shows version, start time, hotkeys, and PAUSED badge when paused
+   - Info bars show active arguments and live stats (Copied, Total Chars, Avg Len, Lines)
+   - Bottom status bar displays "In clipboard: <text>" truncated cleanly to terminal width
+   - Multiline and control characters are sanitized for display while preserving original text
 
-2. ARROW KEY NAVIGATION
-   - UP ARROW: Move selection up one item (to older items)
-   - DOWN ARROW: Move selection down one item (to newer items)
-   - Auto-scrolling: View automatically scrolls when needed
-   - When no item is selected, UP selects the newest, DOWN selects the oldest
+2. FULL KEYBOARD NAVIGATION (WINDOWS & LINUX)
+   - UP / DOWN ARROWS: Move selection one item up (older) or down (newer)
+   - u / d / PgUp / PgDn: Move selection and scroll by one page
+   - HOME / END: Jump to the oldest or newest entry in the ring buffer
+   - DELETE: Clear the TUI log buffer and reset session counters
+   - q: Exit TUI mode and continue running in normal console mode
 
-3. CTRL+ENTER TO COPY SELECTED ITEM
-   - Press CTRL+ENTER while an item is highlighted
-   - The selected item's text is copied to system clipboard
-   - Clipboard is cleared first, then filled with the selected text
-   - Confirmation: Text appears in system clipboard (can be pasted anywhere)
+3. CLIPBOARD RETRIEVAL HOTKEYS
+   - CTRL+ENTER (configurable via COPY_HOTKEY): Copy the selected entry back to clipboard
+   - CTRL+SHIFT+ENTER: Copy all entries from the TUI log buffer (newline-separated)
+   - ALT+SHIFT+P (configurable via PAUSE_HOTKEY): Toggle pause/resume
+   - CTRL+Z (Windows) / CTRL+C (Linux) (configurable via STOP_HOTKEY): Exit cleanly
 
 USAGE EXAMPLE:
 ==============
-./autocopy.exe --tui --1click --force
-
-Then:
-1. Copy texts by selecting them in other windows (single click)
-2. Items appear in the TUI log area
-3. Use UP/DOWN arrows to navigate the list
-4. White bar shows current selection
-5. Press CTRL+ENTER to copy selected item to clipboard
-6. Press CTRL+Z to exit
-
-NAVIGATION:
-===========
-- UP ARROW: Previous item (older)
-- DOWN ARROW: Next item (newer)
-- CTRL+ENTER: Copy selected item to clipboard
-- CTRL+Z: Exit application
+./autocopy_linux --no-config --tui --2click --dedup --trim
+autocopy.exe --no-config --tui --2click --dedup --trim
